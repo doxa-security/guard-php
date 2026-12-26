@@ -1,0 +1,56 @@
+{
+  "name": "doxa-security/guard",
+  "description": "Doxa Shield for PHP apps: a turnkey in-app guard (blocking from day one) with Laravel and PSR-15 middleware and safe defaults baked in.",
+  "type": "library",
+  "license": "proprietary",
+  "keywords": ["security", "waf", "rate-limiting", "middleware", "laravel", "psr-15", "doxa", "shield"],
+  "homepage": "https://doxa.tech",
+  "version": "1.0.0",
+  "require": {
+    "php": ">=8.1",
+    "ext-sodium": "*"
+  },
+  "require-dev": {
+    "psr/http-message": "^1.1 || ^2.0",
+    "psr/http-factory": "^1.0",
+    "psr/http-server-middleware": "^1.0"
+  },
+  "suggest": {
+    "ext-apcu": "Keeps counters and bans in shared memory instead of temp files.",
+    "psr/http-server-middleware": "For the PSR-15 middleware (Doxa\\ShieldMiddleware, Doxa\\Guard\\Psr15Middleware).",
+    "psr/http-factory": "For the PSR-15 middleware's response factory.",
+    "illuminate/support": "For the Laravel service provider (Doxa\\Laravel\\ShieldServiceProvider)."
+  },
+  "autoload": {
+    "files": [
+      "src/Guard.php"
+    ],
+    "psr-4": {
+      "Doxa\\Guard\\": "src/",
+      "Doxa\\": "turnkey/"
+    }
+  },
+  "extra": {
+    "laravel": {
+      "providers": [
+        "Doxa\\Laravel\\ShieldServiceProvider"
+      ]
+    }
+  },
+  "scripts": {
+    "test": [
+      "php tests/reference.php",
+      "php tests/run.php",
+      "php tests/remote.php",
+      "php tests/turnkey.php",
+      "php tests/store.php",
+      "php tests/report.php"
+    ]
+  },
+  "archive": {
+    "exclude": ["/tests", "/.gitattributes"]
+  },
+  "config": {
+    "sort-packages": true
+  }
+}
