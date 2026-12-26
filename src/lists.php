@@ -40,6 +40,17 @@ const ATTACK_PATTERNS = [
     'metadata_address' => '~169\\.254\\.169\\.254~i',
     'null_byte' => '~\\x00~i',
 ];
+/** Attack strings in what a request carries, such as a form, JSON or a webhook, in this order: the basic list, until Doxa Cloud sends the full one. */
+const BODY_PATTERNS = [
+    'sql_injection' => '~(\\bunion\\b\\s+(all\\s+)?select\\b\\s+(null\\b|\\*|\\d|[\\w.,() ]{1,200}\\bfrom\\b))|(\\b(or|and)\\b\\s*[\\x27\\x22]?\\d+[\\x27\\x22]?\\s*=\\s*[\\x27\\x22]?\\d+)|(\\x27\\s*(or|and)\\s*\\x27[^\\x27]{0,100}\\x27\\s*=\\s*\\x27)|(\\x27\\s*--\\s*([\\x22&]|$))|(;\\s*drop\\s+table\\b)~i',
+    'script_injection' => '~(<\\s*script\\b)|(<[^<>]*\\bon(error|load)\\s*=)~i',
+    'command_injection' => '~(\\$\\((id|whoami|cat|curl|wget)\\b)|(/bin/(ba)?sh\\s+-)~i',
+    'path_traversal' => '~\\.\\.[/\\\\](etc|proc|windows)\\b~i',
+    'template_injection' => '~\\$\\{\\s*jndi\\s*:~i',
+    'nosql_injection' => '~[\\x22\\x27]\\s*:\\s*\\{\\s*[\\x22\\x27]\\$(ne|gt|regex)[\\x22\\x27]~i',
+];
+/** The name of a page to sign in, sign up or enter a code, wherever it is: matched against each part of the path. */
+const SIGN_IN_NAME = '~^([a-z0-9_-]*(log|sign)[_-]?(in|on|up)|register|otp|totp|mfa|2fa|verify[_-](code|otp)|(forgot|reset)[_-]?password|password[_-](reset|forgot))(\\.[a-z]{2,5})?$~i';
 /** Pages not found that every site gets from ordinary browsers; never counted. */
 const HARMLESS_404 = '~(/favicon\\.ico|/apple-touch-icon[\\w-]*\\.png|\\.map|/robots\\.txt|/sitemap[\\w-]*\\.xml|/manifest\\.(json|webmanifest)|/\\.well-known/|/ads\\.txt|/browserconfig\\.xml)$~i';
 /** The rules every app starts with, as JSON: starterConfig in src/guard/index.ts. */

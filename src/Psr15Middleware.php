@@ -29,7 +29,7 @@ final class Psr15Middleware implements MiddlewareInterface
             $method = $request->getMethod();
             [$path, $query] = psr_target($request);
             $ua = $request->getHeaderLine('User-Agent') ?: null;
-            $d = $this->guard->check($ip, $method, $path, $query, $ua, $request->getHeaderLine('Accept-Language') ?: null);
+            $d = judge_psr($this->guard, $ip, $method, $path, $query, $ua, $request);
             if ($d->block) {
                 $response = psr_block($d, $this->responses);
                 $this->guard->record($ip, $method, $path, $d->status, 0.0, $ua, $d);
@@ -42,7 +42,7 @@ final class Psr15Middleware implements MiddlewareInterface
         $started = microtime(true);
         $status = 500; // what the app answers when it throws
         try {
-            $response = $handler->handle($request);
+            $response = psr_handle($request, $handler, $this->responses, $d);
             $status = $response->getStatusCode();
             return $response;
         } finally {

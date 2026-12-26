@@ -33,6 +33,9 @@ return [
     // 'config' below, and a basic list of patterns.
     'key' => env('DOXA_KEY'),
 
+    // The business check follows the switch on the app's Shield tab. Set this to false to keep it off whatever that says.
+    // 'business' => false,
+
     // Optional: local rules to run instead of Doxa's starter rules: an array, or a path to a
     // doxa-shield.json file.
     // 'config' => storage_path('doxa-shield.json'),

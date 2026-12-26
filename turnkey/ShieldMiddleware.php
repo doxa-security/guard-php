@@ -10,7 +10,10 @@ use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\MiddlewareInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 
+use function Doxa\Guard\judge_psr;
+use function Doxa\Guard\psr_answer;
 use function Doxa\Guard\psr_block;
+use function Doxa\Guard\psr_handle;
 use function Doxa\Guard\psr_target;
 
 /**
@@ -29,7 +32,7 @@ final class ShieldMiddleware implements MiddlewareInterface
 
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
-        $guard = $decision = null;
+        $guard = $decision = $seen = $response = null;
         try {
             $guard = $this->shield->guard();
             [$path, $query] = psr_target($request);
@@ -37,12 +40,16 @@ final class ShieldMiddleware implements MiddlewareInterface
                 $method = $request->getMethod();
                 $ua = $request->getHeaderLine('User-Agent') ?: null;
                 $ip = $this->shield->clientIp($request->getHeaderLine('X-Forwarded-For'), (string) ($request->getServerParams()['REMOTE_ADDR'] ?? ''));
-                $decision = $guard->check($ip, $method, $path, $query, $ua, $request->getHeaderLine('Accept-Language') ?: null);
+                $decision = judge_psr($guard, $ip, $method, $path, $query, $ua, $request, $text);
                 if ($decision->block) {
                     $response = psr_block($decision, $this->responses);
                     $guard->record($ip, $method, $path, $decision->status, 0.0, $ua, $decision);
                     return $response;
                 }
+                $seen = !$this->shield->watches($method, $path) ? null : [
+                    'ip' => $ip, 'method' => $method, 'path' => $path, 'query' => $query, 'userAgent' => $ua, 'body' => $text,
+                    'authorization' => $request->getHeaderLine('Authorization'), 'cookie' => $request->getHeaderLine('Cookie'), 'type' => $request->getHeaderLine('Content-Type'),
+                ];
             }
         } catch (\Throwable $e) {
             $this->shield->report('Doxa Shield passed a request through after an error: ' . $e->getMessage());
@@ -52,12 +59,16 @@ final class ShieldMiddleware implements MiddlewareInterface
         $started = microtime(true);
         $status = 500; // what the app answers when it throws
         try {
-            $response = $handler->handle($request);
+            $response = psr_handle($request, $handler, $this->responses, $decision);
             $status = $response->getStatusCode();
             return $response;
         } finally {
             if ($decision !== null) {
-                $guard->record($ip, $method, $path, $status, (microtime(true) - $started) * 1000, $ua, $decision);
+                $ms = (microtime(true) - $started) * 1000;
+                $guard->record($ip, $method, $path, $status, $ms, $ua, $decision);
+                if ($seen !== null && !$decision->block) { // it may have been refused while the app read it
+                    $this->shield->seen($seen + ['status' => $status, 'ms' => $ms, 'answer' => $response === null ? null : psr_answer($response)]);
+                }
             }
         }
     }

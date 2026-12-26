@@ -16,6 +16,9 @@ namespace Doxa\Guard;
 
 require_once __DIR__ . '/lists.php';
 require_once __DIR__ . '/Store.php';
+require_once __DIR__ . '/Body.php';
+require_once __DIR__ . '/Long.php';
+require_once __DIR__ . '/Exchange.php';
 
 const BOT_CATEGORIES = ['attack_tool', 'no_user_agent', 'script_client', 'fake_browser'];
 const SIGNALS = ['not_found', 'auth_failures', 'server_errors', 'secret_files', 'attack_patterns', 'odd_methods'];
@@ -55,6 +58,16 @@ function path_matches(string $path, string $prefix): bool
 {
     [$p, $r] = [match_path($path), match_path($prefix)];
     return $p === $r || str_starts_with($p, rtrim($r, '/') . '/');
+}
+
+/**
+ * Whether this is a page to sign in, sign up or enter a code, wherever it is and whatever is before its name:
+ * /api/admin-login, /en/login, /portal/sign-in.php. A list of whole paths always misses some.
+ */
+function is_sign_in_path(string $path): bool
+{
+    $parts = array_values(array_filter(explode('/', match_path($path)), static fn (string $s): bool => $s !== ''));
+    return ($parts[0] ?? '') === 'sessions' || first_match([SIGN_IN_NAME], ...array_map(fold(...), $parts)) !== null;
 }
 
 /**
@@ -261,7 +274,7 @@ function decode_all(string $s): string
 {
     $s = utf8($s);
     for ($i = 0; $i < 2; $i++) {
-        $next = preg_replace_callback('~(?:%[0-9a-f]{2})++~i', static fn (array $m): string => utf8(rawurldecode($m[0])), strtr($s, '+', ' ')) ?? throw new \RuntimeException('decoding: ' . preg_last_error_msg());
+        $next = utf8(rawurldecode(strtr($s, '+', ' ')));
         if ($next === $s) {
             break;
         }
@@ -286,13 +299,14 @@ function fold(string $s): string
  * can't read is left out, and a list with none left stays the basic one. PHP keeps compiled patterns in each of its
  * processes, so only the first request of a process pays for compiling.
  *
- * @param mixed $sent {attack: list<[name, pattern]>, secret: list<pattern>}, patterns as text, all ignoring case
- * @return array{0: array<string, string>, 1: array<string>} attack patterns by name and number, and secret paths
+ * @param mixed $sent {attack: list<[name, pattern]>, body: list<[name, pattern]>, secret: list<pattern>}, patterns as text, all ignoring case
+ * @return array{0: array<string, string>, 1: array<string>, 2: array<string, string>} attack patterns in the address, by
+ *   name and number, secret paths, and attack patterns in what a request carries (Body.php)
  */
 function compile_lists(mixed $sent): array
 {
     if (!is_array($sent)) {
-        return [ATTACK_PATTERNS, SECRET_PATHS];
+        return [ATTACK_PATTERNS, SECRET_PATHS, BODY_PATTERNS];
     }
     $read = static function (mixed $source): ?string {
         if (!is_string($source) || $source === '' || strlen($source) > 4_000) {
@@ -307,60 +321,169 @@ function compile_lists(mixed $sent): array
         return null;
     };
     $list = static fn (mixed $l): array => is_array($l) ? array_slice(array_values($l), 0, 500) : [];
-    $attack = $secret = [];
-    set_error_handler(static fn (): bool => true); // the app's own would hear of a pattern that PHP can't read
-    try {
-        foreach ($list($sent['attack'] ?? null) as $i => $entry) {
+    $named = static function (mixed $l) use ($list, $read): array {
+        $out = [];
+        foreach ($list($l) as $i => $entry) {
             $name = is_array($entry) ? $entry[0] ?? null : null;
             if (is_string($name) && preg_match('~^[a-z_]{1,40}$~D', $name) && ($re = $read($entry[1] ?? null)) !== null) {
-                $attack["$name $i"] = $re; // several may have one name
+                $out["$name $i"] = $re; // several may have one name
             }
         }
+        return $out;
+    };
+    set_error_handler(static fn (): bool => true); // the app's own would hear of a pattern that PHP can't read
+    try {
+        $attack = $named($sent['attack'] ?? null);
+        $body = $named($sent['body'] ?? null);
         $secret = array_filter(array_map($read, $list($sent['secret'] ?? null)));
     } finally {
         restore_error_handler();
     }
-    return [$attack ?: ATTACK_PATTERNS, $secret ?: SECRET_PATHS];
+    return [$attack ?: ATTACK_PATTERNS, $secret ?: SECRET_PATHS, $body ?: BODY_PATTERNS];
 }
 
 /**
- * The key of the first pattern that matches, or null. preg_match answers false, not 0, when a text is too much for it.
- * That is never "no match": the pattern is tried again without the JIT, the others are still tried, and if none of them
- * matches it is a fault, which the guard reports.
+ * The key of the first pattern that matches one of the texts, or null. preg_match answers false, not 0, when a text is too
+ * much for it. That is never "no match": the pattern is tried again without the JIT and then on the text in pieces, the
+ * others are still tried, and if none of them matches it is a fault, which the guard reports.
  *
  * @param array<string> $patterns
  */
-function first_match(array $patterns, string $text): string|int|null
+function first_match(array $patterns, string ...$texts): string|int|null
+{
+    return first_found($patterns, ...$texts)[0] ?? null;
+}
+
+/** @return array{0: string|int, 1: string, 2: int, 3: int}|null the same, with the text it is in and where the match starts and ends */
+function first_found(array $patterns, string ...$texts): ?array
 {
     $fault = null;
     foreach ($patterns as $name => $re) {
-        $hit = @preg_match($re, $text);
-        if ($hit === false) {
-            $hit = @preg_match($re[0] . '(*NO_JIT)' . substr($re, 1), $text);
-        }
-        if ($hit) {
-            return $name;
-        }
-        if ($hit === false) {
-            $fault ??= "pattern $name: " . preg_last_error_msg();
+        foreach ($texts as $text) {
+            $hit = try_match($re, $text, 0, $m) ?? match_in_pieces($re, $text, $m);
+            if ($hit) {
+                return [$name, $text, $m[0][1], $m[0][1] + strlen($m[0][0])];
+            }
+            if ($hit === null) {
+                $fault ??= "pattern $name: " . preg_last_error_msg();
+            }
         }
     }
     return $fault === null ? null : throw new \RuntimeException($fault);
 }
 
+/** Whether the pattern matches from $from on, and where; null when the text is too much for it, without the JIT as well. */
+function try_match(string $re, string $text, int $from = 0, ?array &$m = null): ?bool
+{
+    $hit = @preg_match($re, $text, $m, PREG_OFFSET_CAPTURE, $from);
+    if ($hit === false) {
+        $hit = @preg_match($re[0] . '(*NO_JIT)' . substr($re, 1), $text, $m, PREG_OFFSET_CAPTURE, $from);
+    }
+    return $hit === false ? null : (bool) $hit;
+}
+
+/** The same for a text that is too much at once: in pieces that overlap by half, smaller ones when those are too much too. */
+function match_in_pieces(string $re, string $text, ?array &$m = null): ?bool
+{
+    $long = strlen($text);
+    foreach ([32_768, 4_096, 512] as $size) {
+        $failed = $long === 0;
+        for ($from = 0; $from < $long && !($failed && $size > 512); $from = $next) {
+            $to = min($long, $from + $size);
+            $next = $to === $long ? $long : $to - intdiv($size, 2);
+            $hit = try_match($re, substr($text, 0, $to), $from, $m); // from the start of the text, so that ^ and \b stay true
+            $failed = $failed || $hit === null;
+            if (!$hit) {
+                continue;
+            }
+            if ($to === $long || $m[0][1] + strlen($m[0][0]) < $to) {
+                return true;
+            }
+            // It ends where the piece does, so it may be only the cut that makes it match: look again from where it starts.
+            $next = $m[0][1] > $from ? $m[0][1] : $next;
+        }
+        if (!$failed) {
+            return false;
+        }
+    }
+    return null;
+}
+
+/** How long a piece of an attack may be in an event, and how much of the text it is made from. */
+const MAX_PIECE = 80;
+const MAX_LOOK = 400;
+const MAX_NEAR = 2_000;
+
+/**
+ * Text of an attack, folded, as it may leave the app: printable ASCII, short, and without what may be someone's. What is
+ * hidden is hidden before the text is cut, so no half of it is left. After the name of a secret nothing is shown at all:
+ * where a password ends can't be told. The same as shown in src/guard/behavior.ts.
+ *
+ * @return string|null null when something could not be hidden: then none of the text may leave
+ */
+function shown(string $folded): ?string
+{
+    try {
+        $plain = @preg_replace('~[^\x20-\x7E]+~', '?', $folded);
+        $out = $plain === null ? null : @preg_replace([
+            '~(bearer|basic) +[a-z0-9._\~+/=-]+~i',
+            '~((?:pass|pwd|secret|credential|token|key|auth|cookie|session|signature|card|cvv|cvc|pin|otp)[a-z0-9_-]*.{0,8}?(?:[:=>]|%3[ad])).*~i',
+            '~[a-z0-9_.+-]+@[a-z0-9-]+\.[a-z0-9.-]+~i',
+            '~[0-9](?:[ .-]?[0-9]){12,}~', // cards; an address has at most 12
+            '~[0-9](?:[ -]?[0-9]){5,}~',
+        ], ['$1 [hidden]', '$1[hidden]', '[hidden]', '[hidden]', '[hidden]'], substr($plain, 0, MAX_LOOK));
+        $out = $out === null ? null : @preg_replace_callback('~[a-z0-9_+-]{12,}~i', static fn (array $m): string => strlen($m[0]) >= 40 || strpbrk($m[0], '0123456789') !== false ? '[hidden]' : $m[0], $out);
+    } catch (\Throwable) {
+        return null; // the app's own error handler may throw
+    }
+    if ($out === null) {
+        return null;
+    }
+    // What was cut off above may have left half of something that would have been hidden: the end goes, back to what was.
+    if (strlen($plain) > MAX_LOOK || strlen($folded) >= MAX_NEAR) {
+        $hidden = strrpos($out, '[hidden]');
+        $out = substr($out, 0, max(($hidden === false ? -1 : $hidden) + 8, strlen($out) - 100));
+    }
+    $out = trim($out, ' ');
+    return strlen($out) > MAX_PIECE ? substr($out, 0, MAX_PIECE) . '...' : $out;
+}
+
+/**
+ * The first pattern that is in any of the folded texts, with what it matched and what follows in the same field: the
+ * attack is often in what comes after, as in ;cat /etc/passwd.
+ *
+ * @return array{0: string, 1: ?string}|null the kind of attack, and the piece as an event may hold it
+ */
+function first_attack(array $patterns, string ...$texts): ?array
+{
+    $hit = first_found($patterns, ...$texts);
+    if ($hit === null) {
+        return null;
+    }
+    [$name, $text, $from, $to] = $hit;
+    $near = substr($text, $from, MAX_NEAR);
+    $matched = min($to - $from, strlen($near));
+    return [explode(' ', (string) $name)[0], shown(substr($near, 0, $matched + strcspn($near, '&"', $matched)))];
+}
+
 /** The attack pattern a request carries, if any. */
 function attack_pattern(string $path, string $query = '', array $patterns = ATTACK_PATTERNS): ?string
 {
+    return attack_in($path, $query, $patterns)[0] ?? null;
+}
+
+/** @return array{0: string, 1: ?string}|null the attack in the address of a request, if any: its kind, and the piece that gives it away */
+function attack_in(string $path, string $query = '', array $patterns = ATTACK_PATTERNS): ?array
+{
     $raw = $path . '?' . $query;
     if (str_contains($raw, '%00')) {
-        return 'null_byte';
+        return ['null_byte', '%00'];
     }
     // Looked for before decoding, which would turn them into line ends that the patterns can't see.
-    if (preg_match('~%0d%0a|%0a%0d|%0d%0d~i', $raw)) {
-        return 'crlf_injection';
+    if (preg_match('~%0d%0a|%0a%0d|%0d%0d~i', $raw, $m)) {
+        return ['crlf_injection', $m[0]];
     }
-    $hit = first_match($patterns, fold(decode_all($raw)));
-    return $hit === null ? null : explode(' ', $hit)[0];
+    return first_attack($patterns, fold(decode_all($raw)));
 }
 
 function is_secret_path(string $path, array $patterns = SECRET_PATHS): bool
@@ -463,6 +586,13 @@ function validate(array $cfg): array
     if (isset($cfg['sample']) && (!is_numeric($cfg['sample']) || $cfg['sample'] < 0 || $cfg['sample'] > 1)) {
         $problems[] = 'sample must be between 0 and 1.';
     }
+    $size = $cfg['size'] ?? null;
+    if (array_key_exists('size', $cfg) && !(is_array($size) && is_int($size['maxMb'] ?? null) && $size['maxMb'] >= 1 && $size['maxMb'] <= 10_240 && in_array($size['over'] ?? null, ['block', 'report'], true))) {
+        $problems[] = 'size must have maxMb, a whole number from 1 to 10240, and over, "block" or "report".';
+    }
+    if (array_key_exists('business', $cfg) && !is_bool($cfg['business'])) {
+        $problems[] = 'business must be true or false.';
+    }
     foreach (is_array($cfg['signatures'] ?? null) ? $cfg['signatures'] : [] as $name => $list) {
         $bad = !is_array($list) || count($list) > 500 || array_filter($list, static fn ($s): bool => !is_string($s) || $s === '' || strlen($s) > 64 || $s !== strtolower($s));
         if ($bad) {
@@ -471,6 +601,12 @@ function validate(array $cfg): array
     }
     return $problems;
 }
+
+/** The largest request an app takes, unless its rules say otherwise, and what happens with a larger one. */
+const DEFAULT_SIZE = ['maxMb' => 50, 'over' => 'block'];
+const MB = 1_048_576;
+/** What the events of a request that is too large name as its rule. */
+const SIZE_RULE = ['id' => 'request-size', 'reason' => 'Requests larger than this app takes'];
 
 final class Decision
 {
@@ -485,6 +621,11 @@ final class Guard
     private array $cfg;
     private array $rules;
     public readonly string $mode;
+    /** @var array{bytes: int, refuse: bool} the largest request the app takes, and whether a larger one is refused */
+    public readonly array $limit;
+    /** Whether the owner has the business check on: see Exchange.php. */
+    public readonly bool $business;
+    private array $size;
     /** @var callable|null */
     private $onEvent;
     /** @var callable|null */
@@ -501,6 +642,8 @@ final class Guard
     private array $attackPatterns;
     /** @var array<string> */
     private array $secretPaths;
+    /** @var array<string, string> */
+    private array $bodyPatterns;
     private array $metrics = ['checked' => 0, 'matched' => 0, 'blocked' => 0, 'wouldBlock' => 0, 'errors' => 0, 'byRule' => []];
 
     /**
@@ -518,7 +661,10 @@ final class Guard
         $this->cfg = $cfg;
         $this->rules = $cfg['rules'] ?? [];
         $this->mode = $cfg['mode'];
-        [$this->attackPatterns, $this->secretPaths] = compile_lists($cfg['patterns'] ?? null);
+        $this->business = ($cfg['business'] ?? false) === true;
+        $this->size = $cfg['size'] ?? DEFAULT_SIZE;
+        $this->limit = ['bytes' => $this->size['maxMb'] * MB, 'refuse' => $this->mode === 'enforce' && $this->size['over'] === 'block'];
+        [$this->attackPatterns, $this->secretPaths, $this->bodyPatterns] = compile_lists($cfg['patterns'] ?? null);
         $this->onEvent = $onEvent;
         $this->onRecord = $onRecord;
         $this->store = $store ?? default_store();
@@ -562,6 +708,9 @@ final class Guard
      * Judge a request. Never throws: a fault lets the request through and is reported as one event.
      *
      * @param string $path as the visitor sent it, not decoded
+     * @param string $body what the request carries, as text: see sent_text() and psr_body(). It is looked through for
+     *   attacks and forgotten: an event holds only the short piece that gives an attack away, with secrets hidden. For a
+     *   request of any length, see judge()
      */
     public function check(string $ip, string $method, string $path, string $query = '', ?string $userAgent = null, ?string $acceptLanguage = null, string $body = ''): Decision
     {
@@ -575,20 +724,8 @@ final class Guard
                     continue;
                 }
                 [$d, $detail, $quiet] = $hit;
-                $enforce = $this->mode === 'enforce';
-                $this->metrics['matched']++;
-                $this->metrics[$enforce ? 'blocked' : 'wouldBlock']++;
-                $this->metrics['byRule'][$rule['id']] = ($this->metrics['byRule'][$rule['id']] ?? 0) + 1;
-                $event = $this->event($rule, $ip, $method, $path, $detail);
-                if ($detail === 'attack_tool') {
-                    $event['tool'] = attack_tool($userAgent, $this->cfg['signatures']['attackTools'] ?? null);
-                }
-                $this->emit($event, $quiet);
-                if (!$enforce) {
-                    return new Decision(false, null, null, $event);
-                }
-                $d->event = $event;
-                return $d;
+                $tool = $detail === 'attack_tool' ? attack_tool($userAgent, $this->cfg['signatures']['attackTools'] ?? null) : null;
+                return $this->caught($rule, $d, $ip, $method, $path, $detail, $hit[3] ?? null, $quiet, $tool);
             } catch (\Throwable $e) {
                 $fault ??= $e; // the other rules still count
             }
@@ -597,6 +734,59 @@ final class Guard
             $this->fault($fault, $ip, $method, $path);
         }
         return new Decision(false, failed: $fault !== null);
+    }
+
+    /** Count it, make its event, and refuse it when the guard is to. $watch: it is only to be reported, whatever the mode. */
+    private function caught(array $rule, Decision $d, string $ip, string $method, string $path, ?string $detail, ?string $matched = null, bool $quiet = false, ?string $tool = null, bool $watch = false): Decision
+    {
+        $enforce = $this->mode === 'enforce' && !$watch;
+        $this->metrics['matched']++;
+        $this->metrics[$enforce ? 'blocked' : 'wouldBlock']++;
+        $this->metrics['byRule'][$rule['id']] = ($this->metrics['byRule'][$rule['id']] ?? 0) + 1;
+        $event = array_replace($this->event($rule, $ip, $method, $path, $detail), ['action' => $enforce ? 'blocked' : 'would_block']);
+        $event += ($matched === null || $matched === '' ? [] : ['matched' => $matched]) + ($tool === null ? [] : ['tool' => $tool]);
+        $this->emit($event, $quiet);
+        if (!$enforce) {
+            return new Decision(false, null, null, $event);
+        }
+        $d->event = $event;
+        return $d;
+    }
+
+    /** What follows a long request while it is read: see Long.php. */
+    public function follow(string $ip, string $method, string $path): Follow
+    {
+        return new Follow($this, $ip, strtoupper($method), $path);
+    }
+
+    /** @internal see Follow. A request this large: what is caught, if it is more than the app takes. Never throws. */
+    public function judgeSize(int $bytes, string $ip, string $method, string $path): ?Decision
+    {
+        if ($bytes <= $this->limit['bytes']) {
+            return null;
+        }
+        try {
+            return $this->caught(SIZE_RULE, new Decision(true, 413), $ip, $method, $path, "too_large; over the limit of {$this->size['maxMb']} MB", watch: $this->size['over'] === 'report');
+        } catch (\Throwable) {
+            $this->metrics['errors']++;
+            return null; // fail open, as check() does
+        }
+    }
+
+    /** @internal see Follow. A stretch of what a request carries: what is caught in it. Never throws. */
+    public function judgeText(string $text, string $ip, string $method, string $path): ?Decision
+    {
+        try {
+            foreach ($this->behaviour() as $rule) {
+                $hit = $this->onBody($rule, $text);
+                if ($hit !== null) {
+                    return $this->caught($rule, $hit[0], $ip, $method, $path, $hit[1], $hit[3]);
+                }
+            }
+        } catch (\Throwable) {
+            $this->metrics['errors']++;
+        }
+        return null;
     }
 
     private function event(array $rule, string $ip, string $method, string $path, ?string $detail): array
@@ -733,7 +923,7 @@ final class Guard
             case 'behavior':
                 return $this->onRequest($rule, $ip, $method, $path, $query, $body);
             default:
-                if ((isset($rule['method']) && $rule['method'] !== $method) || !self::onPath($rule, $path)) {
+                if ((isset($rule['method']) && $rule['method'] !== $method) || !(self::onPath($rule, $path) || (self::coversSignIn($rule) && is_sign_in_path($path)))) {
                     return null;
                 }
                 $t = $this->now();
@@ -756,6 +946,13 @@ final class Guard
             }
         }
         return false;
+    }
+
+    /** A rule for both /login and /signin, as the starter's, is meant for sign-in wherever the app has it. */
+    private static function coversSignIn(array $rule): bool
+    {
+        $paths = (array) ($rule['paths'] ?? []);
+        return in_array('/login', $paths, true) && in_array('/signin', $paths, true);
     }
 
     private function exempt(array $rule, string $ip): bool
@@ -820,10 +1017,10 @@ final class Guard
         if (!$exempt && ($this->store->get($this->visitors, $rule['id'] . '|' . rate_key($ip), $t)['banUntil'] ?? 0) > $t) {
             return [new Decision(true, 403), 'banned', true];
         }
-        $detail = $signal = null;
+        $detail = $signal = $matched = null;
         // Capped, so a huge request can't cost much on every check.
         if (in_array('attack_patterns', $rule['watch'], true)) {
-            $detail = attack_pattern($path, cut($query, 8_192), $this->attackPatterns) ?? ($body === '' ? null : attack_pattern('', cut($body, 16_384), $this->attackPatterns));
+            [$detail, $matched] = attack_in($path, cut($query, 8_192), $this->attackPatterns) ?? [null, null];
             $signal = $detail === null ? null : 'attack_patterns';
         }
         if ($signal === null && in_array('secret_files', $rule['watch'], true) && is_secret_path($path, $this->secretPaths)) {
@@ -833,13 +1030,19 @@ final class Guard
             $detail = $signal = 'odd_methods';
         }
         if ($signal === null) {
-            return null;
+            return $this->onBody($rule, $body); // last, and never a step towards a ban: see Body.php
         }
         [$banned, $started] = $exempt ? [false, null] : $this->count($rule, $ip, $signal);
         if ($banned) {
             return [new Decision(true, 403), 'banned', true]; // by another request, just now
         }
-        return [new Decision(true, 403), $started === null ? $detail : "$detail; $started", false];
+        return [new Decision(true, 403), $started === null ? $detail : "$detail; $started", false, $matched];
+    }
+
+    private function onBody(array $rule, string $text): ?array
+    {
+        $found = $text !== '' && in_array('attack_patterns', $rule['watch'], true) ? body_attack($text, $this->bodyPatterns) : null;
+        return $found === null ? null : [new Decision(true, 403), "$found[0]; in what was sent", false, $found[1]];
     }
 
     private function onResponse(array $rule, string $ip, string $path, ?int $status): ?string
@@ -871,12 +1074,12 @@ const BLOCKED_BANNER = 'Secured by Doxa AI';
  */
 function block_page(?int $status): string
 {
-    $limited = $status === 429;
-    $code = $limited ? 429 : ($status ?? 403);
-    $heading = $limited ? 'Too many requests' : 'Access denied';
-    $detail = $limited
-        ? 'Too many requests were received from your connection. Please wait a moment and try again.'
-        : 'Your request could not be completed.';
+    $code = $status ?? 403;
+    [$heading, $detail] = match ($status) {
+        429 => ['Too many requests', 'Too many requests were received from your connection. Please wait a moment and try again.'],
+        413 => ['File too large', 'What you sent is larger than this site accepts. Please try a smaller file.'],
+        default => ['Access denied', 'Your request could not be completed.'],
+    };
     return <<<HTML
         <!DOCTYPE html>
         <html lang="en">
@@ -976,6 +1179,59 @@ function psr_block(Decision $d, \Psr\Http\Message\ResponseFactoryInterface $resp
     return $response;
 }
 
+/**
+ * Run the app. When the guard refuses the request while the app reads it (ReplayStream), the visitor gets the refusal,
+ * whatever the app made of it.
+ *
+ * @param Decision|null $d what the guard said before, replaced when it refuses now
+ */
+function psr_handle(\Psr\Http\Message\ServerRequestInterface $request, \Psr\Http\Server\RequestHandlerInterface $handler, \Psr\Http\Message\ResponseFactoryInterface $responses, ?Decision &$d): \Psr\Http\Message\ResponseInterface
+{
+    $stream = $response = $thrown = null;
+    try {
+        $stream = $d === null ? null : $request->getBody();
+    } catch (\Throwable) {
+        // Then there is nothing to refuse later on.
+    }
+    try {
+        $response = $handler->handle($request);
+    } catch (\Throwable $thrown) {
+    }
+    if ($stream instanceof ReplayStream && $stream->refused !== null) {
+        $d = $stream->refused;
+        try {
+            return psr_block($d, $responses);
+        } catch (\Throwable) {
+            // The app's own answer, then.
+        }
+    }
+    return $response ?? throw $thrown;
+}
+
+/** Judge the request that plain PHP is answering. $text becomes what it carries, as far as the guard read it. */
+function judge_sent(Guard $guard, string $ip, string $method, string $path, string $query, ?string $ua, ?string &$text = null): Decision
+{
+    $language = isset($_SERVER['HTTP_ACCEPT_LANGUAGE']) ? (string) $_SERVER['HTTP_ACCEPT_LANGUAGE'] : null;
+    return judge($guard, $guard->follow($ip, $method, $path), (int) ($_SERVER['CONTENT_LENGTH'] ?? $_SERVER['HTTP_CONTENT_LENGTH'] ?? 0),
+        static function (string $body) use ($guard, $ip, $method, $path, $query, $ua, $language, &$text): Decision {
+            return $guard->check($ip, $method, $path, $query, $ua, $language, $text = $body);
+        }, sent(...));
+}
+
+/** Judge a PSR-7 request. $request becomes the one to hand on, and $text what it carries, as far as the guard read it. */
+function judge_psr(Guard $guard, string $ip, string $method, string $path, string $query, ?string $ua, \Psr\Http\Message\ServerRequestInterface &$request, ?string &$text = null): Decision
+{
+    $language = $request->getHeaderLine('Accept-Language') ?: null;
+    return judge($guard, $guard->follow($ip, $method, $path), (int) $request->getHeaderLine('Content-Length'),
+        static function (string $body) use ($guard, $ip, $method, $path, $query, $ua, $language, &$text): Decision {
+            return $guard->check($ip, $method, $path, $query, $ua, $language, $text = $body);
+        },
+        static function () use (&$request): Sent {
+            [$request, $sent] = psr_sent($request);
+            return $sent;
+        });
+}
+
 /** The status PHP answers with. An error that ended the script is a 500, also where PHP showed it and sent 200. */
 function final_status(): ?int
 {
@@ -1000,7 +1256,7 @@ function protect(Guard $guard, bool|int $trustProxy = false): void
         [$path, $query] = request_target();
         $ua = isset($_SERVER['HTTP_USER_AGENT']) ? (string) $_SERVER['HTTP_USER_AGENT'] : null;
         $started = microtime(true);
-        $d = $guard->check($ip, $method, $path, $query, $ua, isset($_SERVER['HTTP_ACCEPT_LANGUAGE']) ? (string) $_SERVER['HTTP_ACCEPT_LANGUAGE'] : null);
+        $d = judge_sent($guard, $ip, $method, $path, $query, $ua);
         if (!$d->block) {
             register_shutdown_function(static function () use ($guard, $ip, $method, $path, $ua, $d, $started): void {
                 $guard->record($ip, $method, $path, final_status(), (microtime(true) - $started) * 1000, $ua, $d);

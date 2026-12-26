@@ -6,11 +6,20 @@ namespace Doxa\Laravel;
 
 use Doxa\BlockResponse;
 use Doxa\Guard\Decision;
+use Doxa\Guard\Sent;
 use Doxa\Shield;
 
 use function Doxa\Guard\block_page;
+use function Doxa\Guard\carries_body;
+use function Doxa\Guard\endless;
+use function Doxa\Guard\judge;
+use function Doxa\Guard\php_has_read;
+use function Doxa\Guard\read_on;
+use function Doxa\Guard\read_up_to;
+use function Doxa\Guard\symfony_answer;
 
 use const Doxa\Guard\BLOCKED_BANNER;
+use const Doxa\Guard\MAX_READ;
 
 /**
  * Laravel middleware for Doxa Shield, wired with the safe defaults in Doxa\Shield. Add it to the
@@ -41,7 +50,7 @@ final class DoxaShield
      */
     public function handle(object $request, callable $next): mixed
     {
-        $guard = $decision = null;
+        $guard = $decision = $seen = $response = $text = null;
         try {
             $guard = $this->shield->guard();
             $path = (string) $request->getPathInfo(); // as sent, without the folder the app is in
@@ -51,12 +60,22 @@ final class DoxaShield
                 $ip = $this->shield->clientIp((string) ($request->headers->get('X-Forwarded-For') ?? ''), (string) ($request->server->get('REMOTE_ADDR') ?? ''));
                 // Not getQueryString() first: that puts the query in order, and drops what a name is given twice.
                 $query = (string) ($request->server->get('QUERY_STRING') ?? $request->getQueryString() ?? '');
-                $decision = $guard->check($ip, $method, $path, $query, $ua, $request->headers->get('Accept-Language') ?: null);
+                $length = (string) ($request->headers->get('Content-Length') ?? $request->server->get('CONTENT_LENGTH') ?? '');
+                $language = $request->headers->get('Accept-Language') ?: null;
+                $decision = judge($guard, $guard->follow($ip, $method, $path), (int) $length,
+                    static function (string $body) use ($guard, $ip, $method, $path, $query, $ua, $language, &$text): Decision {
+                        return $guard->check($ip, $method, $path, $query, $ua, $language, $text = $body);
+                    },
+                    fn (): Sent => $this->sent($request, $method, $length));
                 if ($decision->block) {
                     $response = $this->block($decision);
                     $guard->record($ip, $method, $path, $decision->status, 0.0, $ua, $decision);
                     return $response;
                 }
+                $seen = !$this->shield->watches($method, $path) ? null : [
+                    'ip' => $ip, 'method' => $method, 'path' => $path, 'query' => $query, 'userAgent' => $ua, 'body' => $text,
+                    'authorization' => $request->headers->get('Authorization'), 'cookie' => $request->headers->get('Cookie'), 'type' => $request->headers->get('Content-Type'),
+                ];
             }
         } catch (\Throwable $e) {
             $this->shield->report('Doxa Shield passed a request through after an error: ' . $e->getMessage());
@@ -71,8 +90,52 @@ final class DoxaShield
             return $response;
         } finally {
             if ($decision !== null) {
-                $guard->record($ip, $method, $path, $status, (microtime(true) - $started) * 1000, $ua, $decision);
+                $ms = (microtime(true) - $started) * 1000;
+                $guard->record($ip, $method, $path, $status, $ms, $ua, $decision);
+                $seen === null || $this->shield->seen($seen + ['status' => $status, 'ms' => $ms, 'answer' => symfony_answer($response)]);
             }
+        }
+    }
+
+    /**
+     * What the request carries. Not getContent(), which would hold all of a large upload in memory: as a stream it is read
+     * in stretches, and the request object gives the app the whole of it afterwards. An upload's fields and file names are
+     * taken from the request, since PHP has parsed it by then.
+     */
+    private function sent(object $request, string $method, string $length): Sent
+    {
+        try {
+            $headers = $request->headers;
+            if (!carries_body($method, $length, (string) $headers->get('Transfer-Encoding'))) {
+                return new Sent();
+            }
+            $type = (string) $headers->get('Content-Type');
+            if (stripos($type, 'multipart/') === 0 && ($request->request->all() || $request->files->all())) {
+                $name = static function (mixed $f) use (&$name): mixed {
+                    return is_array($f) ? array_map($name, $f) : (is_object($f) ? [method_exists($f, 'getClientOriginalPath') ? $f->getClientOriginalPath() : $f->getClientOriginalName(), $f->getClientMimeType()] : '');
+                };
+                return new Sent($type, fields: [$name($request->files->all()), $request->request->all()]);
+            }
+            $stream = $request->getContent(true);
+            if (!is_resource($stream) || !($about = stream_get_meta_data($stream))['seekable']) {
+                return new Sent();
+            }
+            $here = (int) $length > 0 || ($about['uri'] ?? '') !== 'php://input' || php_has_read();
+            $read = static fn (int $n): string|false => fread($stream, $n);
+            $endless = endless($type, $here);
+            $bytes = read_up_to($read, $endless);
+            rewind($stream); // it may be the request's own
+            if ($bytes === '' && $request->request->all()) {
+                return new Sent($type, fields: $request->request->all());
+            }
+            $rest = $endless || strlen($bytes) < MAX_READ ? null : static function (callable $each) use ($stream, $read): void {
+                fseek($stream, MAX_READ);
+                read_on($read, $each);
+                rewind($stream);
+            };
+            return new Sent($type, (string) $headers->get('Content-Encoding'), $bytes, rest: $rest);
+        } catch (\Throwable) {
+            return new Sent(); // it can't be read here: the app will find the same
         }
     }
 

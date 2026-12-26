@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Doxa;
 
+use Doxa\Guard\ExchangeSender;
 use Doxa\Guard\Guard;
 use Doxa\Guard\RemoteRules;
 use Doxa\Guard\Reporter;
@@ -11,11 +12,13 @@ use Doxa\Guard\Store;
 use Psr\Http\Message\ResponseFactoryInterface;
 
 use function Doxa\Guard\app_id;
+use function Doxa\Guard\buffered_answer;
 use function Doxa\Guard\client_address;
 use function Doxa\Guard\default_log;
 use function Doxa\Guard\default_store;
 use function Doxa\Guard\file_sink;
 use function Doxa\Guard\final_status;
+use function Doxa\Guard\judge_sent;
 use function Doxa\Guard\load_config;
 use function Doxa\Guard\path_allowed;
 use function Doxa\Guard\private_dir;
@@ -31,6 +34,9 @@ use function Doxa\Guard\starter_config;
  *     becomes an error page.
  *   - **Everyone is checked, signed in or not.** An attacker can sign in with a stolen password or simply register. `authed`
  *     is only a signal for the app's own use.
+ *   - **It reads what each request carries** (forms, JSON, webhooks), inside the app, to look for attacks. Only the short
+ *     piece that gives an attack away is kept and sent to Doxa, with secrets hidden. An attack there refuses that request
+ *     and never bans the address. The app still gets every byte.
  *   - **The whole site is guarded.** `allow` is empty; it is meant only for a path whose real traffic trips a rule.
  *   - **The visitor's address comes from X-Forwarded-For**, counted from the end. `trustProxy` is how many proxies add to
  *     that header (default 1). The web server that runs PHP adds nothing, so don't count it, nor the proxies that Apache's
@@ -42,6 +48,9 @@ use function Doxa\Guard\starter_config;
  *   - **It blocks from the first request.** A mode set here or in `config` wins over the dashboard both ways. With a key and
  *     no mode the dashboard decides, and Shield only records until the first verified rules; `cloudManaged` true puts the
  *     dashboard in charge anyway.
+ *   - **The business check** follows the switch on the app's Shield tab: Doxa then also gets a summary of requests and
+ *     answers, made in the app, without passwords, keys, cards and what people write (Exchange.php). `business` false
+ *     keeps it off.
  *
  * Plain PHP, at the top of index.php:
  *   Doxa\Shield::make()->protect();
@@ -61,6 +70,8 @@ final class Shield
     /** @var callable|null fn(string $message): void */
     private $onError = null;
     private ?Reporter $reporter = null;
+    /** For the business check. Null without Doxa Cloud, or when the app switched it off. */
+    private ?ExchangeSender $exchanges = null;
     /** @var array{initial: array, key: string, url: ?string, keys: array, store: Store, managed: bool}|null */
     private ?array $cloud = null;
     /** @var callable|null fn(array $config): Guard */
@@ -92,6 +103,7 @@ final class Shield
      *   key?: ?string,
      *   cloud?: bool,
      *   cloudManaged?: bool,
+     *   business?: false,
      *   doxaUrl?: ?string,
      *   keys?: array,
      *   spoolDir?: string,
@@ -122,7 +134,10 @@ final class Shield
             if (self::$atEnd === []) {
                 // Twice, to come after what the app itself does at the end: that may still add to the page.
                 register_shutdown_function(static function (): void {
-                    register_shutdown_function(static fn () => array_walk(self::$atEnd, static fn (self $s) => $s->afterResponse()));
+                    register_shutdown_function(static fn () => array_walk(self::$atEnd, static function (self $s): void {
+                        $s->afterResponse();
+                        $s->exchanges?->stop();
+                    }));
                 });
             }
             self::$atEnd[$self->reporter->dir] = $self;
@@ -200,6 +215,9 @@ final class Shield
                 $this->onError ?? static function (string $m): void { error_log($m); },
             );
         }
+        if ($this->reporter !== null && $cloud && ($o['business'] ?? true) !== false) {
+            $this->exchanges = new ExchangeSender($spool, $key, ExchangeSender::url($url), fn (): bool => $this->guard?->business === true, $app);
+        }
         $onEvent = function (array $e) use ($report): void {
             $this->flagged = true;
             $this->reporter?->add($e);
@@ -263,7 +281,11 @@ final class Shield
             $rules = time() >= ($reporter->state()['rules'] ?? 0);
             $early = !$answered || self::canFinishEarly();
             $send = $send && ($early || $caught || $rules);
-            if (!$send && !$rules) {
+            $tell = $this->exchanges !== null && ($early ? $this->exchanges->waiting() : $rules);
+            if (!$early && !$rules) {
+                $this->exchanges?->settle();
+            }
+            if (!$send && !$rules && !$tell) {
                 return;
             }
             if ($answered) {
@@ -275,6 +297,9 @@ final class Shield
             if ($send) {
                 $reporter->run();
             }
+            if ($tell) {
+                $this->exchanges->run(!$early); // else there is no telling when the next chance comes
+            }
         } catch (\Throwable) {
             // Reporting must never break the app.
         }
@@ -285,6 +310,7 @@ final class Shield
     {
         try {
             $this->reporter?->run();
+            $this->exchanges?->run(true);
         } catch (\Throwable) {
         }
     }
@@ -353,6 +379,23 @@ final class Shield
             }
         }
         return $this->guard;
+    }
+
+    /**
+     * For the middleware: whether the business check wants to see this request, and seen() what it carried and what the
+     * app answered. Only for one that was let through. Neither ever throws.
+     */
+    public function watches(string $method, string $path): bool
+    {
+        // Where the visitor would wait for it, only what can go with the next batch or with the next rules.
+        return $this->exchanges !== null && $this->exchanges->watches($method, $path)
+            && (self::canFinishEarly() || $this->exchanges->shares() || time() >= ($this->reporter->state()['rules'] ?? 0));
+    }
+
+    /** @param array $s as Doxa\Guard\exchange() reads it. It is only remembered until the visitor has their page. */
+    public function seen(array $s): void
+    {
+        $this->exchanges?->seen($s);
     }
 
     /** The visitor's address, read from X-Forwarded-For the same way across every Doxa guard. */
@@ -424,11 +467,19 @@ final class Shield
             $method = (string) ($_SERVER['REQUEST_METHOD'] ?? 'GET');
             $ua = isset($_SERVER['HTTP_USER_AGENT']) ? (string) $_SERVER['HTTP_USER_AGENT'] : null;
             $ip = $this->clientIp((string) ($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''), (string) ($_SERVER['REMOTE_ADDR'] ?? ''));
-            $decision = $guard->check($ip, $method, $path, $query, $ua, isset($_SERVER['HTTP_ACCEPT_LANGUAGE']) ? (string) $_SERVER['HTTP_ACCEPT_LANGUAGE'] : null);
-            $started = microtime(true);
+            $decision = judge_sent($guard, $ip, $method, $path, $query, $ua, $text);
+            $started = microtime(true); // of the app itself
             $record = static fn (?int $status) => $guard->record($ip, $method, $path, $status, (microtime(true) - $started) * 1000, $ua, $decision);
             if (!$decision->block) {
-                $this->finish = $record;
+                $seen = !$this->watches($method, $path) ? null : [
+                    'ip' => $ip, 'method' => $method, 'path' => $path, 'query' => $query, 'userAgent' => $ua, 'body' => $text,
+                    'authorization' => (string) ($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? ''),
+                    'cookie' => (string) ($_SERVER['HTTP_COOKIE'] ?? ''), 'type' => (string) ($_SERVER['CONTENT_TYPE'] ?? $_SERVER['HTTP_CONTENT_TYPE'] ?? ''),
+                ];
+                $this->finish = $seen === null ? $record : function (?int $status) use ($record, $seen, $started): void {
+                    $record($status);
+                    $this->seen($seen + ($status === null ? [] : ['status' => $status, 'ms' => (microtime(true) - $started) * 1000, 'answer' => buffered_answer()]));
+                };
                 if (!$this->finishesAtEnd) {
                     $this->finishesAtEnd = true;
                     register_shutdown_function(fn () => $this->finishRequest(true));

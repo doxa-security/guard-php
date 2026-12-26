@@ -11,7 +11,8 @@ namespace Doxa\Guard;
  *
  * What a banned address is refused is summed on the way out: one event each would flood the reporter in the middle
  * of an attack, and none at all would hide most of what Shield did. What cannot be sent is dropped, with a warning at
- * most once a minute that never holds the key. Events carry no query string, body or cookies.
+ * most once a minute that never holds the key. Of a request, events carry no cookies, and of its query string and body only the short piece that
+ * gives an attack away, with secrets hidden.
  */
 final class Reporter
 {

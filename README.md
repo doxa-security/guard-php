@@ -51,7 +51,9 @@ pool passes it on (`env[DOXA_KEY] = $DOXA_KEY`). Then:
 Without a key the starter rules below run offline and nothing is sent anywhere. `'cloud' => false` ignores the key.
 
 A finding holds the time, the visitor's address, the method, the path (at most 200 characters), the rule and what it
-matched, and the name of a known attack tool. Never the query string, body, cookies or the key.
+matched, and the name of a known attack tool. For an attack in the query string or in what was sent it also holds the piece
+of text that gives it away: at most 80 characters, with secrets, long numbers and email addresses hidden before it leaves
+your app. Never the rest of the request, its cookies or the key.
 
 The signed rules are kept with the counters ([where](#where-it-keeps-things)), and their signature is checked again each
 time they are read.
@@ -67,6 +69,30 @@ after a response:
 - **A worker loop of your own** (RoadRunner, Swoole): use `psr15()`, since `protect()` ends the script when it refuses a
   request. Call `$shield->afterResponse()` after each response and `$shield->flush()` before the worker stops. Without the
   first, one request about every minute does that work before it is answered.
+
+## The business check
+
+Some gaps look like no attack: a price that can be changed, a coupon that works twice, an order that belongs to somebody
+else. With a key, Doxa's AI looks for those once a day. It is **on by default**; switch it off on the app's Shield tab, or in
+code with `Doxa\Shield::make(['business' => false])`, which wins over the tab. It never blocks anything.
+
+For it, Shield makes a summary of a request and its answer inside your app and sends that to Doxa:
+
+- **Sent:** the time, the method, the path, the status, the time taken, the names of fields, amounts, recent dates, and words
+  known to be harmless, such as `paid` or `admin`. Ids become a code, and so does who asked. Of everything else, also in a
+  field Shield has never heard of, only the length is sent.
+- **Never sent:** passwords, keys, tokens, cookies, card data, names, email and postal addresses, phone numbers, the visitor's
+  address, what people write, and files.
+- **Doxa deletes it every day** and keeps only the gaps it found. In your app it is never in a file or a log.
+
+It goes out after the response, at most 300 requests a minute from one server. If Doxa can't be reached it is dropped, and
+Shield waits 10 minutes.
+
+- **With APCu** the requests of all PHP processes share their batches, so install it if you can. Without it each request sends
+  its own, at most 60 a minute and one at a time, and under Apache's mod_php only one goes along each time new rules are fetched.
+- **Answers** are looked at when they are JSON of at most 64 KB; of a longer one only that it was long is sent. In plain PHP
+  that takes `output_buffering` in php.ini, and an answer that fits in it. Streams and files are never touched. Where the
+  answer can't be seen, the request goes alone.
 
 ## Which mode counts
 
@@ -84,9 +110,12 @@ neither word is ignored and said on `onError`; if nothing else sets one, Shield 
 
 The same in every Doxa guard:
 
-- More than 10 POSTs a minute from one address to sign-in, sign-up, code and password-reset pages: refused with a 429.
+- More than 10 POSTs a minute from one address to sign-in, sign-up, code and password-reset pages, wherever the app has
+  them (`/api/admin-login`, `/en/login`): refused with a 429.
 - Known attack tools, and requests with no User-Agent: refused.
 - Scripts such as curl on `/admin`, `/wp-admin` and `/administrator`: refused.
+- Attack strings in what a request carries: a form, JSON, a webhook. Only that request is refused; see
+  [What it reads](#what-it-reads).
 - Attack strings in the path or query, requests for secret files such as `/.env`, and TRACE or CONNECT: refused. An address
   that keeps at it (3 attack strings, 2 secret files or 2 odd methods in 10 minutes) is banned for 2 minutes.
 
@@ -100,6 +129,31 @@ banned address is refused: that is summed and sent as one event for each address
 
 **Your own rules:** pass `'config'`, an array or the path of a `doxa-shield.json`. With a key they apply until the first
 rules from Doxa arrive.
+
+## What it reads
+
+Shield reads what each request carries (forms, JSON, webhooks, the fields and file names of an upload), inside your app, to
+look for attacks. Doxa gets only the kind of attack, the path, and the short piece of text that gives the attack away, with
+secrets hidden. [The business check](#the-business-check) is apart from this.
+
+- **An attack there refuses that request and never bans the address.** A payment company's webhook repeats what its customers
+  typed, so a ban would stop every payment.
+- **Your app still gets every byte, unchanged**, so a signature over the raw bytes still checks out. A long request is looked
+  through to its end, 64 KB at a time, so it is never held in memory whole. That is done before your app runs, or, for a PSR-7
+  stream that can be read only once, while your app reads it: when there is an attack, reading fails and the visitor gets the
+  403 page.
+- **A request over 50 MB is refused** with a 413 page. Set another limit in the dashboard under Shield, or have larger ones
+  only reported; without a key, put `"size": {"maxMb": 200, "over": "block"}` (or `"report"`) in your `config`. Raise it if your
+  app takes larger uploads. PHP's own `post_max_size` and `upload_max_filesize` still count, whatever the limit here is. What a
+  compressed request unpacks to counts as well.
+- **What is inside uploaded files is not looked at**, unless its name or type leaves doubt that it is a file. A document may
+  well show code.
+- A compressed request is checked as it came and, for gzip and deflate when PHP has zlib, unpacked. Your app gets it as it
+  was sent.
+- Of a live stream without a length, such as sound, nothing waits: plain PHP and Laravel look at only the first part that comes.
+  With PSR-15 the rest is looked at as your app reads it.
+- A PUT or PATCH with a form is left to `request_parse_body()` in plain PHP 8.4 and later, so only its length is checked there.
+- A path in `allow` is not read. If reading fails, the request goes through.
 
 ## Behind proxies
 
@@ -167,7 +221,7 @@ $guard?->metrics();               // requests checked and blocked, and hits of e
 Easiest is to do this inside the app. A script sees the same bans only when it runs as PHP's user, with the same temp folder
 and the app's key, and never when they are in APCu.
 
-`$guard->check()` also takes a `body:`, for an app that has read one already. The middleware never reads bodies.
+`$guard->check()` also takes a `body:`, the text that a request carries. `protect()` and the middleware read it for you.
 `Doxa\Guard\protect()` and `Doxa\Guard\Psr15Middleware` are the same without the defaults: they need a `Doxa\Guard\Guard`,
 trust no proxy, and are not connected to Doxa:
 
@@ -196,6 +250,10 @@ answers, and bans are gone. The files outlast that.
 - **Each server counts on its own.** All PHP processes of one server share their limits and bans; two servers don't.
 - **The first rules come after the first response**, so the first requests of a new server are judged by the starter rules
   and the basic list.
+- **In plain PHP it does not look into a form sent with PUT, PATCH or DELETE, on PHP 8.4 and later.** The same goes for
+  every form when `enable_post_data_reading` is off. PHP lets such a form be read only once, so your app's own
+  `request_parse_body()` would get nothing. This goes by the Content-Type the visitor sends, so check that header before
+  you read JSON from such a request. POST is not affected, nor are Laravel and PSR-15 apps.
 - **It does not write the daily files** that `doxa traffic` reads.
 
 ## Install
@@ -207,7 +265,7 @@ Install the package; don't copy its code into your app. A copy gets no new signa
 ```json
 {
   "repositories": [{ "type": "vcs", "url": "https://github.com/doxa-security/guard-php" }],
-  "require": { "doxa-security/guard": "^1.0" }
+  "require": { "doxa-security/guard": "^1.1" }
 }
 ```
 
@@ -217,7 +275,7 @@ Install the package; don't copy its code into your app. A copy gets no new signa
 **Without Composer.** Unpack a release on the server, outside the public folder:
 
 ```sh
-curl -fsSL -o doxa-guard.tar.gz https://github.com/doxa-security/guard-php/archive/refs/tags/v1.0.0.tar.gz
+curl -fsSL -o doxa-guard.tar.gz https://github.com/doxa-security/guard-php/archive/refs/tags/v1.1.0.tar.gz
 mkdir -p /opt/doxa-guard && tar -xzf doxa-guard.tar.gz -C /opt/doxa-guard --strip-components=1
 ```
 
@@ -230,4 +288,5 @@ package holds plain PHP source, and nothing but the guard, its Composer file, th
 
 ## Tested on
 
-PHP 8.6. It is written for PHP 8.1 and later, but has not been run on 8.1, with APCu itself, or inside Laravel or Octane.
+PHP 8.3 and 8.6, in PHP's own server and in PHP-FPM, and with APCu's shared memory on 8.3. It is written for PHP 8.1 and
+later, but has not been run on 8.1, or inside a real Laravel or Octane app.

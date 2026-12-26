@@ -5,7 +5,7 @@
   "license": "proprietary",
   "keywords": ["security", "waf", "rate-limiting", "middleware", "laravel", "psr-15", "doxa", "shield"],
   "homepage": "https://doxa.tech",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "require": {
     "php": ">=8.1",
     "ext-sodium": "*"
@@ -40,7 +40,9 @@
   "scripts": {
     "test": [
       "php tests/reference.php",
+      "php tests/exchange.php",
       "php tests/run.php",
+      "php tests/body.php",
       "php tests/remote.php",
       "php tests/turnkey.php",
       "php tests/store.php",
