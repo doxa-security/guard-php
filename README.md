@@ -181,6 +181,16 @@ with no proxy, and visitors can fake theirs.
 by default, and is meant only for a path whose real traffic trips a rule. A path that only reads as an allowed one after
 decoding, such as `/admin/..%2fapi/payments`, is still checked. A blank entry leaves nothing out; `/` leaves out everything.
 
+To skip only one check for calls you know, such as a partner's server that sends no User-Agent, choose **Let it through** on
+the dashboard's **Your rules** tab, or put it in your rules file. Everything else still applies to those calls:
+
+```json
+"exceptions": [{ "id": "our-partner", "skip": ["no_user_agent"], "paths": ["/api/partner"], "ips": ["203.0.113.7"] }]
+```
+
+`skip` takes the kinds of a `bot` rule, the signals of a `behavior` rule, and `rate_limit`. `no_user_agent`,
+`script_client` and `fake_browser` may be skipped for the whole app; the others need `paths` or `ips`.
+
 ## When something goes wrong
 
 Shield lets the request through. A fault inside it becomes an event with the rule `guard:error`; it never becomes an error
@@ -275,7 +285,7 @@ Install the package; don't copy its code into your app. A copy gets no new signa
 **Without Composer.** Unpack a release on the server, outside the public folder:
 
 ```sh
-curl -fsSL -o doxa-guard.tar.gz https://github.com/doxa-security/guard-php/archive/refs/tags/v1.1.0.tar.gz
+curl -fsSL -o doxa-guard.tar.gz https://github.com/doxa-security/guard-php/archive/refs/tags/v1.2.0.tar.gz
 mkdir -p /opt/doxa-guard && tar -xzf doxa-guard.tar.gz -C /opt/doxa-guard --strip-components=1
 ```
 

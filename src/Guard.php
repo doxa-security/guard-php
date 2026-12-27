@@ -21,6 +21,8 @@ require_once __DIR__ . '/Long.php';
 require_once __DIR__ . '/Exchange.php';
 
 const BOT_CATEGORIES = ['attack_tool', 'no_user_agent', 'script_client', 'fake_browser'];
+/** What an exception can skip for the whole app. The other checks need paths or addresses. */
+const SKIP_ANYWHERE = ['no_user_agent', 'script_client', 'fake_browser'];
 const SIGNALS = ['not_found', 'auth_failures', 'server_errors', 'secret_files', 'attack_patterns', 'odd_methods'];
 const PRIVATE_NETS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16', '100.64.0.0/10', '0.0.0.0/8', '::1/128', '::/128', 'fc00::/7', 'fe80::/10'];
 
@@ -258,6 +260,30 @@ function utf8(string $s): string
     $whole = '[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}';
     $broken = '\xE0[\xA0-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]|\xED[\x80-\x9F]|\xF0[\x90-\xBF][\x80-\xBF]?|[\xF1-\xF3][\x80-\xBF]{1,2}|\xF4[\x80-\x8F][\x80-\xBF]?';
     return preg_replace("~(?:$whole)(*SKIP)(*FAIL)|$broken|[\\x80-\\xFF]~", "\u{FFFD}", $s) ?? throw new \RuntimeException('reading text: ' . preg_last_error_msg());
+}
+
+/**
+ * A long query in stretches with a little of each again in the next, longer than any attack string: nothing hides behind
+ * padding, and none of it costs much. Where one is cut, a letter stands for the rest: "&cat" of "&category=" is not the
+ * command.
+ *
+ * @return string[]
+ */
+function stretches(string $s, int $size = 8_192, int $again = 512): array
+{
+    $n = strlen($s);
+    if ($n <= $size) {
+        return [$s];
+    }
+    $out = [];
+    for ($i = 0; ; $i += $size - $again) {
+        $last = $i + $size >= $n;
+        $out[] = ($i > 0 ? 'z' : '') . substr($s, $i, $size) . ($last ? '' : 'z');
+        if ($last) {
+            // Of an address longer than any visitor's, eight from the start and the last one.
+            return count($out) > 9 ? [...array_slice($out, 0, 8), end($out)] : $out;
+        }
+    }
 }
 
 /** The first $n characters. */
@@ -586,6 +612,9 @@ function validate(array $cfg): array
     if (isset($cfg['sample']) && (!is_numeric($cfg['sample']) || $cfg['sample'] < 0 || $cfg['sample'] > 1)) {
         $problems[] = 'sample must be between 0 and 1.';
     }
+    if (array_key_exists('exceptions', $cfg)) {
+        array_push($problems, ...exception_problems($cfg['exceptions']));
+    }
     $size = $cfg['size'] ?? null;
     if (array_key_exists('size', $cfg) && !(is_array($size) && is_int($size['maxMb'] ?? null) && $size['maxMb'] >= 1 && $size['maxMb'] <= 10_240 && in_array($size['over'] ?? null, ['block', 'report'], true))) {
         $problems[] = 'size must have maxMb, a whole number from 1 to 10240, and over, "block" or "report".';
@@ -597,6 +626,37 @@ function validate(array $cfg): array
         $bad = !is_array($list) || count($list) > 500 || array_filter($list, static fn ($s): bool => !is_string($s) || $s === '' || strlen($s) > 64 || $s !== strtolower($s));
         if ($bad) {
             $problems[] = "signatures.$name must be up to 500 lower-case names of at most 64 characters.";
+        }
+    }
+    return $problems;
+}
+
+/** @return string[] what is wrong with the calls the owner lets through */
+function exception_problems(mixed $exceptions): array
+{
+    if (!is_array($exceptions) || !array_is_list($exceptions) || count($exceptions) > 100) {
+        return ['exceptions must be a list of at most 100.'];
+    }
+    $problems = [];
+    foreach ($exceptions as $e) {
+        $id = is_array($e) && is_string($e['id'] ?? null) ? $e['id'] : '';
+        if (!preg_match('~^[a-z0-9][a-z0-9_-]{0,62}$~D', $id)) {
+            $problems[] = 'An exception needs an id of lower-case letters, digits, - or _.';
+            continue;
+        }
+        // Given but empty is a mistake, never "every path" or "every address".
+        $listed = static fn (string $k, callable $ok): bool => !array_key_exists($k, $e)
+            || (is_array($e[$k]) && $e[$k] && count($e[$k]) <= 200 && !array_filter($e[$k], static fn ($s): bool => !is_string($s) || !$ok($s)));
+        if (!is_array($e['skip'] ?? null) || !$e['skip'] || array_filter($e['skip'], static fn ($c): bool => !in_array($c, [...BOT_CATEGORIES, 'rate_limit', ...SIGNALS], true))) {
+            $problems[] = "Exception $id: skip must list bot categories, signals or rate_limit.";
+        } elseif (!isset($e['paths']) && !isset($e['ips']) && array_diff($e['skip'], SKIP_ANYWHERE)) {
+            $problems[] = "Exception $id: only " . implode(', ', SKIP_ANYWHERE) . ' can be skipped for the whole app; give paths or ips.';
+        }
+        if (!$listed('paths', static fn (string $p): bool => (bool) preg_match('#^/[A-Za-z0-9/_\-.~]*$#D', $p))) {
+            $problems[] = "Exception $id: paths must start with / and use plain characters.";
+        }
+        if (!$listed('ips', static fn (string $ip): bool => (bool) valid_net($ip))) {
+            $problems[] = "Exception $id: ips must be addresses or ranges.";
         }
     }
     return $problems;
@@ -716,10 +776,11 @@ final class Guard
     {
         $this->metrics['checked']++;
         $method = strtoupper($method);
-        $fault = null;
+        $fault = $skip = null;
         foreach ($this->rules as $rule) {
             try {
-                $hit = $this->decide($rule, $ip, $method, $path, $query, $userAgent, $acceptLanguage, $body);
+                $skip ??= $this->skipped($ip, $path);
+                $hit = $this->decide($rule, $skip, $ip, $method, $path, $query, $userAgent, $acceptLanguage, $body);
                 if ($hit === null) {
                     continue;
                 }
@@ -777,8 +838,9 @@ final class Guard
     public function judgeText(string $text, string $ip, string $method, string $path): ?Decision
     {
         try {
+            $skip = $this->skipped($ip, $path);
             foreach ($this->behaviour() as $rule) {
-                $hit = $this->onBody($rule, $text);
+                $hit = in_array('attack_patterns', $skip, true) ? null : $this->onBody($rule, $text);
                 if ($hit !== null) {
                     return $this->caught($rule, $hit[0], $ip, $method, $path, $hit[1], $hit[3]);
                 }
@@ -806,8 +868,9 @@ final class Guard
         try {
             // Shield's own refusals are not the app's errors.
             if (!($decision && ($decision->block || $decision->event || $decision->failed))) {
+                $skip = $this->skipped($ip, $path);
                 foreach ($this->rules as $rule) {
-                    $started = $rule['kind'] === 'behavior' ? $this->onResponse($rule, $ip, $path, $status) : null;
+                    $started = $rule['kind'] === 'behavior' ? $this->onResponse(['watch' => array_diff($rule['watch'], $skip)] + $rule, $ip, $path, $status) : null;
                     if ($started !== null) {
                         $this->emit($this->event($rule, $ip, $method, $path, $started));
                     }
@@ -894,7 +957,7 @@ final class Guard
     }
 
     /** @return array{0: Decision, 1: ?string, 2: bool}|null the refusal, why, and whether it is only because of a ban */
-    private function decide(array $rule, string $ip, string $method, string $path, string $query, ?string $ua, ?string $lang, string $body): ?array
+    private function decide(array $rule, array $skip, string $ip, string $method, string $path, string $query, ?string $ua, ?string $lang, string $body): ?array
     {
         switch ($rule['kind']) {
             case 'block_ip':
@@ -911,7 +974,7 @@ final class Guard
                 if (rule_paths($rule) && !self::onPath($rule, $path)) {
                     return null;
                 }
-                $cat = bot_category($ua, $lang, $rule['block'], $this->cfg['signatures'] ?? []);
+                $cat = bot_category($ua, $lang, array_values(array_diff($rule['block'], $skip)), $this->cfg['signatures'] ?? []);
                 if ($cat !== null && $cat !== 'attack_tool' && in_array($method, ['GET', 'HEAD'], true)) {
                     foreach ($this->cfg['signatures']['trustedCrawlers'] ?? TRUSTED_CRAWLERS as $c) {
                         if (str_contains(strtolower((string) $ua), $c)) {
@@ -921,9 +984,9 @@ final class Guard
                 }
                 return $cat ? [new Decision(true, 403), $cat, false] : null;
             case 'behavior':
-                return $this->onRequest($rule, $ip, $method, $path, $query, $body);
+                return $this->onRequest(['watch' => array_diff($rule['watch'], $skip)] + $rule, $ip, $method, $path, $query, $body);
             default:
-                if ((isset($rule['method']) && $rule['method'] !== $method) || !(self::onPath($rule, $path) || (self::coversSignIn($rule) && is_sign_in_path($path)))) {
+                if (in_array('rate_limit', $skip, true) || (isset($rule['method']) && $rule['method'] !== $method) || !(self::onPath($rule, $path) || (self::coversSignIn($rule) && is_sign_in_path($path)))) {
                     return null;
                 }
                 $t = $this->now();
@@ -936,6 +999,19 @@ final class Guard
                 }
                 return [new Decision(true, 429, max(1, (int) ceil($start + $rule['windowSec'] - $t))), null, false];
         }
+    }
+
+    /** The checks the owner's exceptions skip for this call. */
+    private function skipped(string $ip, string $path): array
+    {
+        $skip = [];
+        foreach ($this->cfg['exceptions'] ?? [] as $e) {
+            $from = !isset($e['ips']) || array_filter($e['ips'], static fn (string $n): bool => ip_in($ip, $n));
+            if ($from && (!isset($e['paths']) || path_allowed($path, $e['paths']))) {
+                array_push($skip, ...$e['skip']);
+            }
+        }
+        return $skip;
     }
 
     private static function onPath(array $rule, string $path): bool
@@ -1018,9 +1094,13 @@ final class Guard
             return [new Decision(true, 403), 'banned', true];
         }
         $detail = $signal = $matched = null;
-        // Capped, so a huge request can't cost much on every check.
         if (in_array('attack_patterns', $rule['watch'], true)) {
-            [$detail, $matched] = attack_in($path, cut($query, 8_192), $this->attackPatterns) ?? [null, null];
+            foreach (stretches($query) as $i => $part) {
+                [$detail, $matched] = attack_in($i === 0 ? $path : '', $part, $this->attackPatterns) ?? [null, null];
+                if ($detail !== null) {
+                    break;
+                }
+            }
             $signal = $detail === null ? null : 'attack_patterns';
         }
         if ($signal === null && in_array('secret_files', $rule['watch'], true) && is_secret_path($path, $this->secretPaths)) {

@@ -73,7 +73,8 @@ final class DoxaShield
                     return $response;
                 }
                 $seen = !$this->shield->watches($method, $path) ? null : [
-                    'ip' => $ip, 'method' => $method, 'path' => $path, 'query' => $query, 'userAgent' => $ua, 'body' => $text,
+                    'ip' => $ip, 'host' => $request->headers->get('X-Forwarded-Host') ?: $request->headers->get('Host'),
+                    'method' => $method, 'path' => $path, 'query' => $query, 'userAgent' => $ua, 'body' => $text,
                     'authorization' => $request->headers->get('Authorization'), 'cookie' => $request->headers->get('Cookie'), 'type' => $request->headers->get('Content-Type'),
                 ];
             }

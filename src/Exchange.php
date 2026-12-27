@@ -343,13 +343,25 @@ function tells(string $method, string $path): bool
 }
 
 /**
+ * The site's own address, as the visitor's request names it. Only a public name: never an IP address, a port or a name
+ * inside a network.
+ */
+function site_of(?string $host): ?string
+{
+    $name = small(trim(explode(',', substr((string) $host, 0, 300), 2)[0]));
+    $name = (string) preg_replace('/\.\z/', '', (string) preg_replace('/:[0-9]{1,5}\z/', '', $name));
+    return strlen($name) <= 253 && preg_match('/\A([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])\z/', $name)
+        && !preg_match('/\.(local|localhost|internal|lan|home|corp|test|invalid|arpa)\z/', $name) ? $name : null;
+}
+
+/**
  * One request and what the app answered, as Doxa gets it.
  *
- * @param array{ip: string, method: string, path: string, query?: ?string, userAgent?: ?string, authorization?: ?string,
+ * @param array{ip: string, method: string, path: string, query?: ?string, host?: ?string, userAgent?: ?string, authorization?: ?string,
  *   cookie?: ?string, type?: ?string, body?: ?string, status?: ?int, ms?: int|float|null, answer?: ?string} $s as the
  *   adapters hand it over, whole and still inside the app
  * @param float $at when, in seconds
- * @return array{at: string, who: string, method: string, path: string, query?: mixed, status?: int, ms?: int, sent?: mixed, answered?: mixed}
+ * @return array{at: string, who: string, method: string, path: string, site?: string, query?: mixed, status?: int, ms?: int, sent?: mixed, answered?: mixed}
  *   who is a code for who asked. u: signed in, as far as can be seen; v: anyone else
  */
 function exchange(array $s, \Closure $coded, float $at): array
@@ -372,6 +384,7 @@ function exchange(array $s, \Closure $coded, float $at): array
         'method' => substr(strtoupper($s['method']), 0, 10),
         'path' => safe_path($s['path'], $coded),
     ] + array_filter([
+        'site' => site_of($s['host'] ?? null),
         'query' => safe_body(cut(utf8((string) ($s['query'] ?? '')), 4_000), 'form-urlencoded', $coded),
         'status' => $s['status'] ?? null,
         'ms' => isset($s['ms']) ? (int) floor($s['ms'] + 0.5) : null,

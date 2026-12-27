@@ -47,7 +47,8 @@ final class ShieldMiddleware implements MiddlewareInterface
                     return $response;
                 }
                 $seen = !$this->shield->watches($method, $path) ? null : [
-                    'ip' => $ip, 'method' => $method, 'path' => $path, 'query' => $query, 'userAgent' => $ua, 'body' => $text,
+                    'ip' => $ip, 'host' => $request->getHeaderLine('X-Forwarded-Host') ?: $request->getHeaderLine('Host'),
+                    'method' => $method, 'path' => $path, 'query' => $query, 'userAgent' => $ua, 'body' => $text,
                     'authorization' => $request->getHeaderLine('Authorization'), 'cookie' => $request->getHeaderLine('Cookie'), 'type' => $request->getHeaderLine('Content-Type'),
                 ];
             }

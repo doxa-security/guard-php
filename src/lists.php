@@ -42,7 +42,7 @@ const ATTACK_PATTERNS = [
 ];
 /** Attack strings in what a request carries, such as a form, JSON or a webhook, in this order: the basic list, until Doxa Cloud sends the full one. */
 const BODY_PATTERNS = [
-    'sql_injection' => '~(\\bunion\\b\\s+(all\\s+)?select\\b\\s+(null\\b|\\*|\\d|[\\w.,() ]{1,200}\\bfrom\\b))|(\\b(or|and)\\b\\s*[\\x27\\x22]?\\d+[\\x27\\x22]?\\s*=\\s*[\\x27\\x22]?\\d+)|(\\x27\\s*(or|and)\\s*\\x27[^\\x27]{0,100}\\x27\\s*=\\s*\\x27)|(\\x27\\s*--\\s*([\\x22&]|$))|(;\\s*drop\\s+table\\b)~i',
+    'sql_injection' => '~(\\bunion\\b\\s+(all\\s+)?select\\b\\s+(null\\b|\\*|\\d|[\\w.,()][\\w.,() ]{0,199}\\bfrom\\b))|(\\b(or|and)\\b\\s*[\\x27\\x22]?\\d+[\\x27\\x22]?\\s*=\\s*[\\x27\\x22]?\\d+)|(\\x27\\s*(or|and)\\s*\\x27[^\\x27]{0,100}\\x27\\s*=\\s*\\x27)|(\\x27\\s*--\\s*([\\x22&]|$))|(;\\s*drop\\s+table\\b)~i',
     'script_injection' => '~(<\\s*script\\b)|(<[^<>]*\\bon(error|load)\\s*=)~i',
     'command_injection' => '~(\\$\\((id|whoami|cat|curl|wget)\\b)|(/bin/(ba)?sh\\s+-)~i',
     'path_traversal' => '~\\.\\.[/\\\\](etc|proc|windows)\\b~i',

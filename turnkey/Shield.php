@@ -472,7 +472,8 @@ final class Shield
             $record = static fn (?int $status) => $guard->record($ip, $method, $path, $status, (microtime(true) - $started) * 1000, $ua, $decision);
             if (!$decision->block) {
                 $seen = !$this->watches($method, $path) ? null : [
-                    'ip' => $ip, 'method' => $method, 'path' => $path, 'query' => $query, 'userAgent' => $ua, 'body' => $text,
+                    'ip' => $ip, 'host' => (string) ($_SERVER['HTTP_X_FORWARDED_HOST'] ?? $_SERVER['HTTP_HOST'] ?? ''),
+                    'method' => $method, 'path' => $path, 'query' => $query, 'userAgent' => $ua, 'body' => $text,
                     'authorization' => (string) ($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? ''),
                     'cookie' => (string) ($_SERVER['HTTP_COOKIE'] ?? ''), 'type' => (string) ($_SERVER['CONTENT_TYPE'] ?? $_SERVER['HTTP_CONTENT_TYPE'] ?? ''),
                 ];
