@@ -18,14 +18,21 @@ use function Doxa\Guard\default_log;
 use function Doxa\Guard\default_store;
 use function Doxa\Guard\file_sink;
 use function Doxa\Guard\final_status;
+use function Doxa\Guard\is_time;
 use function Doxa\Guard\judge_sent;
 use function Doxa\Guard\load_config;
 use function Doxa\Guard\path_allowed;
 use function Doxa\Guard\private_dir;
+use function Doxa\Guard\proxy_count;
+use function Doxa\Guard\proxy_fingerprint;
 use function Doxa\Guard\request_target;
 use function Doxa\Guard\say;
 use function Doxa\Guard\send_block;
+use function Doxa\Guard\sent_caller;
+use function Doxa\Guard\sent_fingerprint;
 use function Doxa\Guard\starter_config;
+use function Doxa\Guard\valid_net;
+use const Doxa\Guard\CHECK_PATH;
 
 /**
  * Doxa Shield for a PHP app, with safe defaults. README.md has the whole story; in short:
@@ -42,6 +49,8 @@ use function Doxa\Guard\starter_config;
  *     that header (default 1). The web server that runs PHP adds nothing, so don't count it, nor the proxies that Apache's
  *     mod_remoteip trusts: it takes them out of the header. Too high, and visitors can fake their address; too low, and
  *     Shield can block everyone behind a proxy.
+ *   - **An attack bans the address**, or, where a TLS edge of your own passes on a JA3 or JA4, only that client at the
+ *     address. `fingerprint` names the header and the proxies that write it: it is believed only on connections from them.
  *   - **Events go to a file**, never in the public folder; `report` takes another path or a function. With a `key` (or
  *     DOXA_KEY) they also go to Doxa, and the rules and the full attack patterns come from there, all once the visitor has
  *     their page: see afterResponse().
@@ -67,6 +76,8 @@ final class Shield
     /** @var callable|null fn(mixed $request): bool */
     private $authed = null;
     private bool|int $trustProxy = 1;
+    /** @var array{header: string, from: list<string>}|null */
+    private ?array $fingerprint = null;
     /** @var callable|null fn(string $message): void */
     private $onError = null;
     private ?Reporter $reporter = null;
@@ -84,6 +95,8 @@ final class Shield
     private bool $finishesAtEnd = false;
     /** Shield caught something in this request, so it is hardly a visitor's. */
     private bool $flagged = false;
+    /** An address check came in, and its owner is waiting for it. */
+    private bool $checked = false;
     /** Null when the guard could not be built; the middleware then fails open. */
     private ?Guard $guard = null;
 
@@ -99,6 +112,7 @@ final class Shield
      *   allow?: list<string>,
      *   authed?: callable,
      *   trustProxy?: bool|int,
+     *   fingerprint?: array{header: string, from: list<string>},
      *   config?: array|string,
      *   key?: ?string,
      *   cloud?: bool,
@@ -122,6 +136,7 @@ final class Shield
         $self->trustProxy = array_key_exists('trustProxy', $options) && (is_bool($options['trustProxy']) || is_int($options['trustProxy']))
             ? $options['trustProxy']
             : 1;
+        $self->fingerprint = $self->fingerprintSource($options['fingerprint'] ?? null);
         $self->allow = (array) ($options['allow'] ?? []);
         try {
             $self->guard = $self->build($options);
@@ -143,6 +158,19 @@ final class Shield
             self::$atEnd[$self->reporter->dir] = $self;
         }
         return $self;
+    }
+
+    /** The setting, or null when it is not set (in Laravel's config it is there but empty) or can't be used. */
+    private function fingerprintSource(mixed $f): ?array
+    {
+        if ($f === null || (is_array($f) && empty($f['header']) && empty($f['from']))) {
+            return null;
+        }
+        $usable = is_array($f) && is_string($f['header'] ?? null) && $f['header'] !== '' && is_array($f['from'] ?? null) && $f['from'];
+        if (!$usable || array_filter($f['from'], static fn ($n): bool => !is_string($n) || !valid_net($n))) {
+            $this->report('Ignored ' . ($usable ? 'a part of ' : '') . 'the fingerprint setting; it must have a header, and from, a list of addresses or ranges of your proxies.');
+        }
+        return $usable ? $f : null;
     }
 
     /** @param array<string,mixed> $o */
@@ -220,17 +248,24 @@ final class Shield
         }
         $onEvent = function (array $e) use ($report): void {
             $this->flagged = true;
+            $this->checked = $this->checked || $e['action'] === 'address_check';
             $this->reporter?->add($e);
-            $report && $report($e);
+            $e['action'] !== 'address_check' && $report && $report($e); // that one is between the app and Doxa
         };
-        $onBanned = function (array $e): void {
-            $this->flagged = true;
-            $this->reporter?->add($e, true);
+        // Without a reporter there is nothing that could sum them.
+        $onBanned = $this->reporter === null ? null : function (array $e): void {
+            $this->flagged = $this->flagged || !in_array($e['action'], ['allowed', 'unsure'], true); // that is a visitor the owner trusts
+            $this->reporter->add($e, true);
         };
         $this->rebuild = static fn (array $rules): Guard => new Guard($rules, $onEvent, $onRecord, $store, null, $onBanned, $app);
         $this->builtAt = time();
         try {
-            return ($this->rebuild)($cfg);
+            $guard = ($this->rebuild)($cfg);
+            // Of rules that came from Doxa this is said when they are new: see refreshRules().
+            if (isset($cfg['access']) && ($this->cloud === null || $cfg === $this->cloud['initial']) && ($this->onError !== null || is_time("access rules $app"))) {
+                array_map($this->report(...), $guard->skippedRules());
+            }
+            return $guard;
         } catch (\Throwable $e) {
             if ($this->cloud === null) {
                 throw $e;
@@ -241,14 +276,14 @@ final class Shield
     }
 
     /** The rules from Doxa; on any trouble the last good ones, or those Shield started with. */
-    private function cloudRules(int $refreshSec, ?callable $onError = null): array
+    private function cloudRules(int $refreshSec, ?callable $onError = null, ?callable $onSkipped = null): array
     {
         $c = $this->cloud;
-        return RemoteRules::loadCloud(initial: $c['initial'], appKey: $c['key'], keys: $c['keys'], doxaUrl: $c['url'], store: $c['store'], refreshSec: $refreshSec, allowRemoteEnforce: $c['managed'], onError: $onError);
+        return RemoteRules::loadCloud(initial: $c['initial'], appKey: $c['key'], keys: $c['keys'], doxaUrl: $c['url'], store: $c['store'], refreshSec: $refreshSec, allowRemoteEnforce: $c['managed'], onError: $onError, trust: $this->proxies(), onSkipped: $onSkipped);
     }
 
     /**
-     * Send what was caught, and fetch new rules, when it is time to: at most every 15 seconds and every 5 minutes.
+     * Send what was caught, and fetch new rules, when it is time to: at most every 15 seconds and about every minute.
      * Runs by itself at the end of the request, once the visitor's connection is closed (PHP-FPM, FrankenPHP,
      * LiteSpeed), and Laravel calls it after every response. In a worker loop of your own (RoadRunner, Swoole), call
      * it after each response is sent; if nothing does, a request does it about once a minute, before it is answered.
@@ -271,7 +306,8 @@ final class Shield
             return;
         }
         try {
-            $send = $reporter->due();
+            $send = $this->checked || $reporter->due();
+            $this->checked = false;
             if ($this->cloud === null) {
                 $send && $reporter->run(); // only to the app's own sink, so nothing to wait for
                 return;
@@ -324,9 +360,9 @@ final class Shield
         $this->cloudRules(0, static function (string $m) use ($reporter, &$failed): void {
             $failed = true;
             $reporter->warn($m);
-        });
+        }, $this->report(...));
         if (!$failed) {
-            $reporter->remember(['rules' => time() + 300 + random_int(0, 30)]); // so that many servers do not all ask at once
+            $reporter->remember(['rules' => time() + 50 + random_int(0, 10)]); // so that many servers do not all ask at once
         }
         $this->builtAt = 0; // a worker that lives on uses them from its next request
     }
@@ -360,11 +396,19 @@ final class Shield
         return preg_match('~^([/\\\\]|[a-z]:|[a-z0-9.+-]+://)~i', $path) ? $path : getcwd() . DIRECTORY_SEPARATOR . $path;
     }
 
-    /** The built guard, or null when it could not be built (the middleware then passes requests through). */
-    public function guard(): ?Guard
+    /**
+     * The built guard, or null when it could not be built (the middleware then passes requests through).
+     *
+     * @param string $path the page that is asked for. An address check may be the first request in a long time, so what
+     *     Doxa knows of it is fetched before it is answered, if that was not done in the last minute.
+     */
+    public function guard(string $path = ''): ?Guard
     {
         if ($this->waitingSince === 0) {
             $this->waitingSince = time();
+        }
+        if (str_starts_with($path, CHECK_PATH)) {
+            $this->catchUp(false);
         } elseif (time() - $this->waitingSince >= 60) {
             $this->waitingSince = time();
             $this->catchUp(false); // PHP that lives on, and nothing calls afterResponse()
@@ -402,6 +446,23 @@ final class Shield
     public function clientIp(?string $forwarded, ?string $remote): string
     {
         return client_address($forwarded, $remote, $this->trustProxy);
+    }
+
+    /** How many proxies in front of the app are trusted. */
+    public function proxies(): int
+    {
+        return proxy_count($this->trustProxy);
+    }
+
+    /**
+     * The client's TLS fingerprint, when the connection is from a proxy that may pass one on (`fingerprint`).
+     *
+     * @param string $peer who really connected
+     * @param callable $header fn(string $name): mixed, the header as one text, or a list of every copy that was sent
+     */
+    public function fingerprint(string $peer, callable $header): ?string
+    {
+        return proxy_fingerprint($this->fingerprint, $peer, $header);
     }
 
     /** True when the path, as it was sent, is opted out of guarding by an entry of `allow`. */
@@ -459,15 +520,15 @@ final class Shield
     {
         try {
             $this->finishRequest(false);
-            $guard = $this->guard();
             [$path, $query, $sent] = request_target();
+            $guard = $this->guard($path);
             if ($guard === null || $this->isAllowed($sent)) {
                 return;
             }
             $method = (string) ($_SERVER['REQUEST_METHOD'] ?? 'GET');
             $ua = isset($_SERVER['HTTP_USER_AGENT']) ? (string) $_SERVER['HTTP_USER_AGENT'] : null;
             $ip = $this->clientIp((string) ($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''), (string) ($_SERVER['REMOTE_ADDR'] ?? ''));
-            $decision = judge_sent($guard, $ip, $method, $path, $query, $ua, $text);
+            $decision = judge_sent($guard, $ip, $method, $path, $query, $ua, $text, sent_fingerprint($this->fingerprint), sent_caller($this->trustProxy));
             $started = microtime(true); // of the app itself
             $record = static fn (?int $status) => $guard->record($ip, $method, $path, $status, (microtime(true) - $started) * 1000, $ua, $decision);
             if (!$decision->block) {

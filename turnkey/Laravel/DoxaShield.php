@@ -5,10 +5,12 @@ declare(strict_types=1);
 namespace Doxa\Laravel;
 
 use Doxa\BlockResponse;
+use Doxa\Guard\Caller;
 use Doxa\Guard\Decision;
 use Doxa\Guard\Sent;
 use Doxa\Shield;
 
+use function Doxa\Guard\as_sent;
 use function Doxa\Guard\block_page;
 use function Doxa\Guard\carries_body;
 use function Doxa\Guard\endless;
@@ -52,19 +54,27 @@ final class DoxaShield
     {
         $guard = $decision = $seen = $response = $text = null;
         try {
-            $guard = $this->shield->guard();
             $path = (string) $request->getPathInfo(); // as sent, without the folder the app is in
+            $guard = $this->shield->guard($path);
             if ($guard !== null && !$this->shield->isAllowed($path)) {
                 $method = (string) $request->getMethod();
                 $ua = $request->headers->get('User-Agent') ?: null;
-                $ip = $this->shield->clientIp((string) ($request->headers->get('X-Forwarded-For') ?? ''), (string) ($request->server->get('REMOTE_ADDR') ?? ''));
+                $peer = (string) ($request->server->get('REMOTE_ADDR') ?? '');
+                $ip = $this->shield->clientIp(implode(',', $request->headers->all('X-Forwarded-For')), $peer);
+                $header = static fn (string $name): mixed => $request->headers->all($name);
+                $fingerprint = $this->shield->fingerprint($peer, $header);
+                // Middleware can change the address, the page and the method on the request object, and a form can name another
+                // method in _method. So for the owner's own rules what the server had counts too.
+                $server = $request->server;
+                $caller = new Caller((string) ($_SERVER['REMOTE_ADDR'] ?? $peer), $this->shield->proxies(), $header,
+                    static fn (): array => [as_sent($server->get('REQUEST_URI')), (array) ($server->get('REQUEST_METHOD') ?? [])]);
                 // Not getQueryString() first: that puts the query in order, and drops what a name is given twice.
                 $query = (string) ($request->server->get('QUERY_STRING') ?? $request->getQueryString() ?? '');
                 $length = (string) ($request->headers->get('Content-Length') ?? $request->server->get('CONTENT_LENGTH') ?? '');
                 $language = $request->headers->get('Accept-Language') ?: null;
                 $decision = judge($guard, $guard->follow($ip, $method, $path), (int) $length,
-                    static function (string $body) use ($guard, $ip, $method, $path, $query, $ua, $language, &$text): Decision {
-                        return $guard->check($ip, $method, $path, $query, $ua, $language, $text = $body);
+                    static function (string $body) use ($guard, $ip, $method, $path, $query, $ua, $language, $fingerprint, $caller, &$text): Decision {
+                        return $guard->check($ip, $method, $path, $query, $ua, $language, $text = $body, $fingerprint, $caller);
                     },
                     fn (): Sent => $this->sent($request, $method, $length));
                 if ($decision->block) {

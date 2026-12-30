@@ -178,25 +178,28 @@ final class RemoteRules
      * @param bool $allowRemoteEnforce let the bundle decide whether Shield blocks; without it, $initial does, both ways
      * @param callable|null $fetch fn(string $url): ?string, for tests or a custom HTTP client
      * @param callable|null $onError fn(string $message): void
+     * @param callable|null $onSkipped the same, for each access rule in newly taken rules that this guard can't follow. The other
+     *   rules are in force, so nothing went wrong; without this one, $onError gets it
      */
     public static function load(
         string $url,
         string $publicKeyB64,
         array $initial,
         ?Store $store = null,
-        int $refreshSec = 300,
+        int $refreshSec = 50,
         bool $allowRemoteEnforce = false,
         ?callable $fetch = null,
         ?callable $onError = null,
         ?int $now = null,
+        ?callable $onSkipped = null,
     ): array {
-        $get = static function () use ($fetch, $url): array {
-            $raw = $fetch ? $fetch($url) : self::get($url);
+        $get = static function (int $version, int $skipped) use ($fetch, $url): array {
+            $raw = $fetch ? $fetch($url) : self::get($url, self::about(null, $skipped));
             return [$raw === null ? 0 : 200, $raw];
         };
         // The one key there is, whatever name the bundle gives it.
         $decide = static fn (array $state, array $bundle, bool $fresh, int $nowMs): array => self::decideBundle($state, ['keyId' => null] + $bundle, [['publicKey' => $publicKeyB64, 'use' => 'current']], 0, $nowMs);
-        return self::current('rules-' . app_id(), "$url|$publicKeyB64", $initial, $store, $refreshSec, $allowRemoteEnforce, $get, $decide, $onError, $now);
+        return self::current('rules-' . app_id(), "$url|$publicKeyB64", $initial, $store, $refreshSec, $allowRemoteEnforce, $get, $decide, $onError, $onSkipped ?? $onError, $now);
     }
 
     /**
@@ -206,8 +209,10 @@ final class RemoteRules
      *
      * @param int $refreshSec how old the rules may get before they are fetched again; PHP_INT_MAX never fetches
      * @param bool $allowRemoteEnforce let the dashboard decide whether Shield blocks; without it, $initial does, both ways
-     * @param callable|null $fetch fn(string $url, ?string $bearer, int $version): array{0:int,1:?string}
+     * @param callable|null $fetch fn(string $url, ?string $bearer, int $version, string $about): array{0:int,1:?string}
      * @param callable|null $onError fn(string $message): void
+     * @param int|null $trust how many proxies in front of the app are trusted; Doxa is told, with what this guard can do
+     * @param callable|null $onSkipped as in load()
      */
     public static function loadCloud(
         array $initial,
@@ -215,18 +220,26 @@ final class RemoteRules
         array $keys = self::DOXA_SHIELD_KEYS,
         ?string $doxaUrl = null,
         ?Store $store = null,
-        int $refreshSec = 300,
+        int $refreshSec = 50,
         bool $allowRemoteEnforce = true,
         ?callable $fetch = null,
         ?callable $onError = null,
         int $maxAgeMs = 604800000,
         ?int $now = null,
+        ?int $trust = null,
+        ?callable $onSkipped = null,
     ): array {
         $appKey ??= (getenv('DOXA_KEY') ?: null);
         $url = self::cloudRulesUrl($doxaUrl);
-        $get = static fn (int $version): array => $fetch ? $fetch($url, $appKey, $version) : self::cloudGet($url, $appKey, $version);
+        $get = static fn (int $version, int $skipped): array => $fetch ? $fetch($url, $appKey, $version, self::about($trust, $skipped)) : self::cloudGet($url, $appKey, $version, self::about($trust, $skipped));
         $decide = static fn (array $state, array $bundle, bool $fresh, int $nowMs): array => self::decideBundle($state, $bundle, $keys, $fresh ? $maxAgeMs : 0, $nowMs);
-        return self::current('rules-' . app_id($appKey), $url, $initial, $store, $refreshSec, $allowRemoteEnforce, $get, $decide, $onError, $now);
+        return self::current('rules-' . app_id($appKey), $url, $initial, $store, $refreshSec, $allowRemoteEnforce, $get, $decide, $onError, $onSkipped ?? $onError, $now);
+    }
+
+    /** What this guard says of itself when it asks for rules, so that the dashboard knows which ones it can follow. */
+    public static function about(?int $trust, int $skipped = 0): string
+    {
+        return 'php/' . VERSION . '; access=1' . ($trust === null ? '' : "; trust=$trust") . "; skipped=$skipped";
     }
 
     /** Why a bundle was not taken, by decideBundle()'s code. */
@@ -242,10 +255,10 @@ final class RemoteRules
      * What load() and loadCloud() share: the rules in the store, fetched again when it is time to, by one process only.
      * The store keeps the whole signed bundle, and its signature is checked again each time it is read.
      *
-     * @param callable $get fn(int $version): array{0:int,1:?string} status and body
+     * @param callable $get fn(int $version, int $skipped): array{0:int,1:?string} status and body, given the version in use and how many of its access rules are skipped
      * @param callable $decide fn(array $state, array $bundle, bool $fresh, int $nowMs): array{0:?array,1:string}, $fresh when just fetched
      */
-    private static function current(string $group, string $id, array $initial, ?Store $store, int $refreshSec, bool $allowRemoteMode, callable $get, callable $decide, ?callable $onError, ?int $now): array
+    private static function current(string $group, string $id, array $initial, ?Store $store, int $refreshSec, bool $allowRemoteMode, callable $get, callable $decide, ?callable $onError, ?callable $onSkipped, ?int $now): array
     {
         $store ??= default_store();
         $now ??= time();
@@ -257,15 +270,16 @@ final class RemoteRules
             // Claimed first, so a slow or broken link is tried once per period and not by every request. With a random
             // spread, so that many servers do not all ask in the same second.
             $mine = false;
-            $next = $now + $refreshSec + random_int(0, min(30, intdiv($refreshSec, 10)));
+            $next = $now + $refreshSec + random_int(0, min(10, intdiv($refreshSec, 5)));
             $store->update($group, $id, $keep, $now, static function (?array $v) use ($now, $next, $bundle, $rules, &$mine): ?array {
                 $mine = $now >= ($v['next'] ?? 0);
                 // One that no longer checks out is dropped, or its version could keep a good one out.
                 $v = $rules === null && ($v['bundle'] ?? null) === $bundle ? [] : $v ?? [];
                 return $mine ? ['next' => $next] + $v : null;
             });
+            $taken = [];
             try {
-                [$status, $raw] = $mine ? $get($rules['version'] ?? 0) : [304, null];
+                [$status, $raw] = $mine ? $get($rules['version'] ?? 0, count(skipped_rules($rules['config'] ?? $initial))) : [304, null];
                 if ($status !== 304) { // 304 = nothing changed
                     if ($status !== 200 || $raw === null) {
                         throw new \RuntimeException($status ? "the rules service answered $status" : 'the rules service could not be reached');
@@ -275,7 +289,7 @@ final class RemoteRules
                     $state = $rules === null ? [] : ['version' => $rules['version'], 'issuedMs' => self::issuedMs($rules), 'app' => $rules['app'] ?? null];
                     [$new, $code] = $decide($state, $bundle, true, $now * 1000);
                     if ($code === 'ok') {
-                        $rules = $new;
+                        $rules = $taken = $new;
                         $entry = ['version' => $new['version'], 'bundle' => array_intersect_key($bundle, ['payload' => 1, 'signature' => 1, 'keyId' => 1])];
                         // Not over newer rules that another process fetched meanwhile.
                         $store->update($group, $id, $keep, $now, static fn (?array $v): ?array => $entry['version'] > ($v['version'] ?? 0) ? $entry + ($v ?? []) : null);
@@ -288,6 +302,9 @@ final class RemoteRules
                     $onError('Kept the current rules: ' . $e->getMessage() . '.');
                 }
             }
+            foreach ($onSkipped === null ? [] : skipped_rules($taken['config'] ?? []) as $why) {
+                $onSkipped($why);
+            }
         }
         $config = $rules['config'] ?? null;
         if ($config === null) {
@@ -298,9 +315,9 @@ final class RemoteRules
     }
 
     /** @return array{0:int,1:?string} [status, body] */
-    private static function cloudGet(string $url, ?string $bearer, int $version): array
+    private static function cloudGet(string $url, ?string $bearer, int $version, string $about): array
     {
-        $headers = ['Accept: application/json'];
+        $headers = ['Accept: application/json', "x-doxa-guard: $about"];
         if ($bearer) {
             $headers[] = 'Authorization: Bearer ' . $bearer;
         }
@@ -351,12 +368,12 @@ final class RemoteRules
         return [$status, $raw === false ? null : $raw];
     }
 
-    private static function get(string $url): ?string
+    private static function get(string $url, string $about): ?string
     {
         if (!preg_match('~^https?://~i', $url)) {
             return null;
         }
-        $ctx = stream_context_create(['http' => ['timeout' => 5, 'header' => "Accept: application/json\r\nUser-Agent: doxa-guard-php\r\n", 'ignore_errors' => false]]);
+        $ctx = stream_context_create(['http' => ['timeout' => 5, 'header' => "Accept: application/json\r\nUser-Agent: doxa-guard-php\r\nx-doxa-guard: $about\r\n", 'ignore_errors' => false]]);
         $raw = @file_get_contents($url, false, $ctx, 0, 2_000_000);
         return $raw === false ? null : $raw;
     }

@@ -13,6 +13,7 @@ use Psr\Http\Server\RequestHandlerInterface;
 use function Doxa\Guard\judge_psr;
 use function Doxa\Guard\psr_answer;
 use function Doxa\Guard\psr_block;
+use function Doxa\Guard\psr_caller;
 use function Doxa\Guard\psr_handle;
 use function Doxa\Guard\psr_target;
 
@@ -34,13 +35,15 @@ final class ShieldMiddleware implements MiddlewareInterface
     {
         $guard = $decision = $seen = $response = null;
         try {
-            $guard = $this->shield->guard();
             [$path, $query] = psr_target($request);
+            $guard = $this->shield->guard($path);
             if ($guard !== null && !$this->shield->isAllowed($path)) {
                 $method = $request->getMethod();
                 $ua = $request->getHeaderLine('User-Agent') ?: null;
-                $ip = $this->shield->clientIp($request->getHeaderLine('X-Forwarded-For'), (string) ($request->getServerParams()['REMOTE_ADDR'] ?? ''));
-                $decision = judge_psr($guard, $ip, $method, $path, $query, $ua, $request, $text);
+                $peer = (string) ($request->getServerParams()['REMOTE_ADDR'] ?? '');
+                $ip = $this->shield->clientIp($request->getHeaderLine('X-Forwarded-For'), $peer);
+                $fingerprint = $this->shield->fingerprint($peer, static fn (string $name): array => $request->getHeader($name));
+                $decision = judge_psr($guard, $ip, $method, $path, $query, $ua, $request, $text, $fingerprint, psr_caller($request, $this->shield->proxies()));
                 if ($decision->block) {
                     $response = psr_block($decision, $this->responses);
                     $guard->record($ip, $method, $path, $decision->status, 0.0, $ua, $decision);

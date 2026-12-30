@@ -34,13 +34,19 @@ function body_pattern(string $text, array $patterns = BODY_PATTERNS): ?string
 /** @return array{0: string, 1: ?string}|null the same, with the piece of text that gives the attack away */
 function body_attack(string $text, array $patterns = BODY_PATTERNS): ?array
 {
+    return first_attack($patterns, ...array_unique(array_map(fold(...), readings($text))));
+}
+
+/** The ways an app may read what was sent: as it came, without its JSON escapes, and as a form. @return array<string> each of them once */
+function readings(string $text): array
+{
     $raw = utf8(substr($text, 0, MAX_TEXT * 4)); // no character is longer than 4 bytes
     if (strlen($raw) > MAX_TEXT && preg_match('~^(?:.{1024}){' . intdiv(MAX_TEXT, 1024) . '}~us', $raw, $m)) {
         $raw = $m[0];
     }
     $plain = str_contains($raw, '\\') ? unescape_json($raw) : $raw;
     $form = strpbrk($plain, '%+') !== false ? decode_all($plain) : $plain;
-    return first_attack($patterns, ...array_unique([fold($raw), fold($plain), fold($form)]));
+    return array_unique([$raw, $plain, $form]);
 }
 
 /** Undo JSON's escapes, so an attack can't hide as \u003cscript. What isn't an escape stays as it is. */
@@ -218,12 +224,13 @@ function unwrapped(string $head, string $value): string
         return '';
     }
     $value = substr($value, 0, intdiv(MAX_TEXT, 2));
+    $name = stripos($head, 'method') === false ? '' : '_method='; // a field that asks for another method is found by its name
     if (strtolower($m[1]) === 'base64') {
         // Some parsers stop at the = that ends it, and others read on.
         $ways = array_unique([substr($value, 0, strcspn($value, '=')), $value]);
-        return implode("&\n", array_map(static fn (string $v): string => (string) base64_decode((string) preg_replace('~[^A-Za-z0-9+/]~', '', $v)), $ways));
+        return implode("&\n", array_map(static fn (string $v): string => $name . base64_decode((string) preg_replace('~[^A-Za-z0-9+/]~', '', $v)), $ways));
     }
-    return unquoted($value);
+    return $name . unquoted($value);
 }
 
 /** Undo quoted-printable. */

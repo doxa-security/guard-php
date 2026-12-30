@@ -10,7 +10,8 @@ namespace Doxa\Guard;
  * and is called once the visitor already has their page (see Doxa\Shield::afterResponse()).
  *
  * What a banned address is refused is summed on the way out: one event each would flood the reporter in the middle
- * of an attack, and none at all would hide most of what Shield did. What cannot be sent is dropped, with a warning at
+ * of an attack, and none at all would hide most of what Shield did. What the owner's own rules did is summed as well, and
+ * what they let through apart, so that neither crowds out the other. What cannot be sent is dropped, with a warning at
  * most once a minute that never holds the key. Of a request, events carry no cookies, and of its query string and body only the short piece that
  * gives an attack away, with secrets hidden.
  */
@@ -21,7 +22,11 @@ final class Reporter
     private const RETRY_AFTER = 60;
     private const WARN_EVERY = 60;
     private const PER_REQUEST = 500;
-    /** Address-and-page pairs summed at once. Past it the page is left out, so the total stays right. */
+    /**
+     * Sums at once: of a banned address (or client there) one for each page, and past this many without the page, so that the
+     * total stays right. Of anything else only the first page is kept: a rule of the owner's has no end, and one visitor who
+     * asks for endless pages must not use up the space there is for reports.
+     */
     private const MAX_TALLY = 500;
     private const MAX_BYTES = 10_000_000;
 
@@ -50,10 +55,10 @@ final class Reporter
         }
     }
 
-    /** Add one event. banned: it is only a refusal of an already banned address, to be summed. */
-    public function add(array $event, bool $banned = false): void
+    /** Add one event. sum: there can be thousands of it, such as refusals of an already banned address. */
+    public function add(array $event, bool $sum = false): void
     {
-        if (!$banned && $this->key === null) {
+        if (!$sum && $this->key === null) {
             return; // the local sink already has it
         }
         $f = open_private($this->dir . '/queue', 'ab');
@@ -61,7 +66,7 @@ final class Reporter
             return;
         }
         if (flock($f, LOCK_EX) && (fstat($f)['size'] ?? 0) < self::MAX_BYTES) {
-            @fwrite($f, ($banned ? 'b' : 'e') . to_json($event) . "\n");
+            @fwrite($f, ($sum ? 'b' : 'e') . to_json($event) . "\n");
         }
         fclose($f);
     }
@@ -111,7 +116,8 @@ final class Reporter
             return [[], [], false];
         }
         $full = (fstat($f)['size'] ?? 0) >= self::MAX_BYTES;
-        $events = $sums = [];
+        $events = [];
+        $sums = [[], []]; // refusals, and what was let through
         while (($line = fgets($f)) !== false) {
             if ($line[0] === 'e') {
                 $events[] = rtrim(substr($line, 1)); // sent on as it is, since there can be very many
@@ -121,20 +127,26 @@ final class Reporter
             if (!is_array($e)) {
                 continue;
             }
-            $id = "{$e['ruleId']}|{$e['ip']}|{$e['path']}";
-            if (!isset($sums[$id]) && count($sums) >= self::MAX_TALLY) {
-                $e['path'] = '';
-                $id = "{$e['ruleId']}|{$e['ip']}|";
+            $detail = $e['detail'] ?? '';
+            $passed = (int) in_array($e['action'], ['allowed', 'unsure'], true);
+            // Of what an address on a list or an owner's rule refuses, only the first page is kept: such a rule has no end, and one
+            // visitor who asks for endless pages must not use up the space there is for reports.
+            $listed = $passed || $detail === '' || $detail === 'unsure_address';
+            $who = "{$e['action']}|{$e['ruleId']}|{$e['ip']}|" . ($e['fingerprint'] ?? '') . '|' . ($listed ? $detail : '') . '|';
+            $id = $listed ? $who : $who . $e['path'];
+            if (!$listed && !isset($sums[$passed][$id]) && count($sums[$passed]) >= self::MAX_TALLY) {
+                $e['path'] = ''; // so a scan of endless pages still counts in full
+                $id = $who;
             }
-            if (isset($sums[$id])) {
-                $sums[$id]['count']++;
-            } elseif (count($sums) < self::MAX_TALLY * 2) {
-                $sums[$id] = $e + ['count' => 1];
+            if (isset($sums[$passed][$id])) {
+                $sums[$passed][$id]['count']++;
+            } elseif (count($sums[$passed]) < self::MAX_TALLY * 2) {
+                $sums[$passed][$id] = $e + ['count' => 1];
             }
         }
         ftruncate($f, 0);
         fclose($f);
-        return [$events, array_values($sums), $full];
+        return [$events, [...array_values($sums[0]), ...array_values($sums[1])], $full];
     }
 
     /** @param list<string> $events as JSON */

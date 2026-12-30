@@ -368,7 +368,7 @@ function sweep(string $dir): void
     $old = static fn (string $f): bool => (int) @filemtime($f) < time() - 8 * 86400;
     foreach (@scandir($dir) ?: [] as $name) {
         $path = "$dir/$name";
-        if (preg_match('/^((rl|bh|rules)-[0-9a-f]{16}-[0-9a-f]{2}\.json|said-[0-9a-f]{16})$/D', $name) && $old($path)) {
+        if (preg_match('/^((rl|bh|ac|rules)-[0-9a-f]{16}-[0-9a-f]{2}\.json|said-[0-9a-f]{16})$/D', $name) && $old($path)) {
             @unlink($path);
         } elseif (preg_match('/^spool-[0-9a-f]{16}$/D', $name) && $old($path) && $old("$path/queue") && $old("$path/state") && $old("$path/lock")) {
             array_map(static fn (string $f) => @unlink("$path/$f"), ['queue', 'state', 'lock']);
@@ -377,18 +377,26 @@ function sweep(string $dir): void
     }
 }
 
-/** The server's error log, at most once a minute for the same message: PHP starts afresh for every request. */
+/** The server's error log, at most once a minute for the same message. */
 function say(string $message): void
 {
     $message = str_starts_with($message, 'Doxa Shield') ? $message : "Doxa Shield: $message";
+    if (is_time($message)) {
+        error_log($message);
+    }
+}
+
+/** Whether a minute has passed since this was last asked for the same thing, by any process: PHP starts afresh for every request. */
+function is_time(string $what): bool
+{
     $dir = private_dir();
     if ($dir !== null) {
-        $mark = "$dir/said-" . substr(hash('sha256', $message), 0, 16);
+        $mark = "$dir/said-" . substr(hash('sha256', $what), 0, 16);
         clearstatcache(true, $mark);
         if ((int) @filemtime($mark) > time() - 60) {
-            return;
+            return false;
         }
         @touch($mark) && @chmod($mark, 0600);
     }
-    error_log($message);
+    return true;
 }

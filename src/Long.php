@@ -362,18 +362,34 @@ function judge(Guard $guard, Follow $follow, int $length, callable $check, calla
         return $d;
     }
     try {
-        $found = look_on($sent, strlen($text), $follow, $max, $length, $d->event !== null);
+        $found = look_on($sent, strlen($text), $follow, $max, $length, $d->event !== null, $d->allowed !== null);
         return $found?->block ? $found : $d;
     } catch (\Throwable) {
         return $d; // what was looked at is judged
     }
 }
 
-/** Looks through all of it, or sees to it that this is done before the app reads it. $caught: there is an event already, and one is enough. */
-function look_on(Sent $sent, int $shown, Follow $follow, int $max, int $length, bool $caught): ?Decision
+/**
+ * Looks through all of it, or sees to it that this is done before the app reads it. $caught: there is an event already, and
+ * one is enough. $trusted: an allow rule of the owner's let it through, so only how much it is counts.
+ */
+function look_on(Sent $sent, int $shown, Follow $follow, int $max, int $length, bool $caught, bool $trusted): ?Decision
 {
-    $over = $follow->size(max($length, $sent->size, strlen($sent->bytes)));
+    $n = strlen($sent->bytes);
+    $over = $follow->size(max($length, $sent->size, $n));
     if ($over?->block || $caught) {
+        return $over;
+    }
+    if ($trusted) {
+        $sent->once?->follow($follow, null, $n, $max);
+        if ($sent->rest !== null && $length === 0) { // else its length is known, and was judged
+            ($sent->rest)(static function (string $part) use ($follow, $max, &$n, &$over): bool {
+                $n += strlen($part);
+                $over = $follow->size($n) ?? $over;
+                more_time();
+                return !$over?->block && $n <= $max;
+            });
+        }
         return $over;
     }
     if ($sent->fields !== null) {
@@ -391,7 +407,6 @@ function look_on(Sent $sent, int $shown, Follow $follow, int $max, int $length, 
     if ($d?->block) {
         return $d;
     }
-    $n = strlen($sent->bytes);
     if ($sent->once !== null) {
         $sent->once->follow($follow, $d ? null : $look, $n, $max);
         return null;

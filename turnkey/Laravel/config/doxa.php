@@ -28,6 +28,14 @@ return [
     // their address.
     'trustProxy' => (int) env('DOXA_TRUST_PROXY', 1),
 
+    // With a TLS edge of your own that passes on JA3 or JA4 fingerprints, an attack bans that client, not everyone who
+    // shares its address. The header, and the addresses or ranges of the proxies that write it, with commas between them:
+    // only on connections from those is it believed. Unset, none is read.
+    'fingerprint' => [
+        'header' => env('DOXA_FINGERPRINT_HEADER'),
+        'from' => array_values(array_filter(array_map('trim', explode(',', (string) env('DOXA_FINGERPRINT_FROM', ''))))),
+    ],
+
     // Doxa Cloud app key. With it, the rules and Doxa's full list of attack patterns come from Doxa, and what Shield
     // catches is reported there after the response is sent; without it, Shield runs on the starter rules or the
     // 'config' below, and a basic list of patterns.

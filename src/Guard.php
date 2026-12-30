@@ -19,7 +19,10 @@ require_once __DIR__ . '/Store.php';
 require_once __DIR__ . '/Body.php';
 require_once __DIR__ . '/Long.php';
 require_once __DIR__ . '/Exchange.php';
+require_once __DIR__ . '/Access.php';
 
+/** This package's version, as in composer.json. */
+const VERSION = '1.3.0';
 const BOT_CATEGORIES = ['attack_tool', 'no_user_agent', 'script_client', 'fake_browser'];
 /** What an exception can skip for the whole app. The other checks need paths or addresses. */
 const SKIP_ANYWHERE = ['no_user_agent', 'script_client', 'fake_browser'];
@@ -73,23 +76,19 @@ function is_sign_in_path(string $path): bool
 }
 
 /**
- * Whether a path is opted out of guarding by one of these entries. It must be under the entry both as an app might read
- * it and just as it came: /admin/..%2fapi/payments can be read as /api/payments, but an app may still serve /admin.
+ * Whether a path is opted out of guarding by one of these entries. It must be under the entry just as it came and in every
+ * way an app might read it: /admin/..%2fapi/payments can be read as /api/payments, but an app may still serve /admin.
  * A blank entry, such as an unset setting, opts nothing out; only "/" opts out the whole site.
  */
 function path_allowed(string $path, array $entries): bool
 {
-    $sent = strtolower($path);
+    $under = [];
     foreach ($entries as $entry) {
-        if (!is_string($entry) || trim($entry) === '') {
-            continue;
-        }
-        $under = rtrim(match_path($entry), '/');
-        if (path_matches($path, $entry) && ($sent === $under || str_starts_with($sent, "$under/"))) {
-            return true;
+        if (is_string($entry) && trim($entry) !== '') {
+            $under[] = allow_entry($entry);
         }
     }
-    return false;
+    return $under && well_under($path, $under);
 }
 
 /** When a block_ip rule ends, in seconds; null when it is not an ISO date. */
@@ -191,35 +190,101 @@ function is_private(string $ip): bool
 function client_address(?string $forwarded, ?string $remote, bool|int $trustProxy): string
 {
     $direct = $remote !== null && $remote !== '' ? $remote : 'unknown';
-    $proxies = (int) $trustProxy;
+    $proxies = proxy_count($trustProxy);
     if ($proxies < 1) {
         return $direct;
     }
-    $seen = array_map(static fn (string $x): string => (string) preg_replace('/^(?:(\d+\.\d+\.\d+\.\d+):\d+|\[([^\]]+)\](?::\d+)?)$/D', '$1$2', trim($x)), explode(',', (string) $forwarded));
-    $seen = array_values(array_filter($seen, static fn (string $x): bool => $x !== ''));
-    // Fewer than the proxies there are: this did not come through all of them.
-    if (count($seen) < $proxies) {
-        return $direct;
-    }
-    $seen = array_slice($seen, 0, count($seen) - $proxies + 1);
-    foreach (array_reverse($seen) as $ip) {
-        if ($ip === 'unknown' || !is_private($ip)) {
-            return $ip;
+    $seen = forwarded_list((string) $forwarded);
+    return $seen[visitor_at($seen, $proxies)] ?? $direct;
+}
+
+/** How many proxies a trustProxy setting stands for. */
+function proxy_count(bool|int $trustProxy): int
+{
+    return max(0, (int) $trustProxy);
+}
+
+/** The addresses in X-Forwarded-For, in order, without ports and brackets. @return list<string> */
+function forwarded_list(string $forwarded): array
+{
+    $seen = array_map(static fn (string $x): string => preg_replace('/^(?:(\d+\.\d+\.\d+\.\d+):\d+|\[([^\]]+)\](?::\d+)?)$/D', '$1$2', $x = trim($x)) ?? $x, explode(',', $forwarded));
+    return array_values(array_filter($seen, static fn (string $x): bool => $x !== ''));
+}
+
+/** Which of them is the visitor. -1 when there are fewer than the proxies there are: this did not come through all of them. */
+function visitor_at(array $seen, int $proxies): int
+{
+    $last = count($seen) - $proxies;
+    for ($i = $last; $i >= 0; $i--) {
+        if ($seen[$i] === 'unknown' || !is_private($seen[$i])) {
+            return $i;
         }
     }
-    return $seen[count($seen) - 1];
+    return max(-1, $last);
 }
 
 /**
- * A path as the app is likely to read it, for matching against a rule: /AUTH, //auth, /%61uth, /./auth and
- * /x/../auth are all /auth. Only used to compare; events keep the path as it came.
+ * A TLS fingerprint (JA3 or JA4) as it is counted, or null for anything else: a header sent twice, left empty or made up.
+ * Then the address is used.
  */
-function match_path(string $path): string
+function clean_fingerprint(mixed $value): ?string
 {
-    $p = (string) preg_replace('~;[^/]*~', '', $path);
-    $p = (string) preg_replace_callback('/%([0-7][0-9a-fA-F])/', static fn (array $m): string => chr((int) hexdec($m[1])), $p);
-    $p = strtr($p, '\\ABCDEFGHIJKLMNOPQRSTUVWXYZ', '/abcdefghijklmnopqrstuvwxyz');
-    $parts = explode('/', $p);
+    $v = is_string($value) ? strtolower(trim($value, " \t\n\r\v\f")) : '';
+    return preg_match(FINGERPRINT_SHAPE . 'D', $v) === 1 ? $v : null;
+}
+
+/**
+ * The fingerprint that a proxy of yours passed on. Anyone can send a header, and one who makes up a new fingerprint for
+ * each request is never banned, so it is read only on connections from the proxies that write it. Never throws.
+ *
+ * @param mixed $source array{header: string, from: list<string>}: the header, and the addresses or ranges of those proxies
+ * @param string $peer who really connected, never an address from a header
+ * @param callable $header fn(string $name): mixed, the header as one text, or a list of every copy that was sent
+ */
+function proxy_fingerprint(mixed $source, string $peer, callable $header): ?string
+{
+    try {
+        $name = is_array($source) ? $source['header'] ?? null : null;
+        $from = is_array($source) ? $source['from'] ?? null : null;
+        if (!is_string($name) || $name === '' || !is_array($from) || !array_filter($from, static fn ($n): bool => is_string($n) && valid_net($n) && ip_in($peer, $n))) {
+            return null;
+        }
+        $sent = $header($name);
+        return clean_fingerprint(is_array($sent) ? (count($sent) === 1 ? reset($sent) : null) : $sent);
+    } catch (\Throwable) {
+        return null; // then the address is used
+    }
+}
+
+/**
+ * The same for the request that plain PHP is answering, where a header sent twice is one text with a comma, and so none.
+ * Not everywhere: nginx before 1.23 with PHP-FPM leaves PHP only the last copy, and PHP's own server before 8.2.25 and
+ * 8.3.13 only the first. Nothing here can tell then, getallheaders() neither, so the proxy must replace the header, not add
+ * to it (README.md, "People who share an address").
+ */
+function sent_fingerprint(mixed $source): ?string
+{
+    return proxy_fingerprint($source, (string) ($_SERVER['REMOTE_ADDR'] ?? ''), static fn (string $name): mixed => $_SERVER['HTTP_' . strtoupper(strtr($name, '-', '_'))] ?? null);
+}
+
+/** A path in plain characters, its .. and . still in it: %41 and A are a, and \ is /. */
+function plain_path(string $path): string
+{
+    if (str_contains($path, '%')) {
+        $path = preg_replace_callback('/%([0-7][0-9a-fA-F])/', static fn (array $m): string => chr((int) hexdec($m[1])), $path) ?? throw new \RuntimeException('reading a path: ' . preg_last_error_msg());
+    }
+    return strtr($path, '\\ABCDEFGHIJKLMNOPQRSTUVWXYZ', '/abcdefghijklmnopqrstuvwxyz');
+}
+
+/**
+ * A path as the app is likely to read it, for matching against a rule: /AUTH, //auth, /%61uth, /./auth, /x/../auth and
+ * /auth;a=1 are all /auth, and so is /auth#x: no browser sends that, but apps leave out what follows the #. Only used to
+ * compare; events keep the path as it came. $whole: with what follows a ; or # still in it, for apps that undo %2f first.
+ */
+function match_path(string $path, bool $whole = false): string
+{
+    $p = $whole ? $path : preg_replace('~;[^/]*~', '', substr($path, 0, strcspn($path, '#'))) ?? throw new \RuntimeException('reading a path: ' . preg_last_error_msg());
+    $parts = explode('/', plain_path($p));
     $out = [];
     foreach ($parts as $s) {
         if ($s === '..') {
@@ -514,7 +579,9 @@ function attack_in(string $path, string $query = '', array $patterns = ATTACK_PA
 
 function is_secret_path(string $path, array $patterns = SECRET_PATHS): bool
 {
-    return first_match($patterns, fold(decode_all($path))) !== null;
+    // Whoever writes a # in the request line gets the file before it from most apps.
+    $read = str_contains($path, '#') ? [$path, substr($path, 0, strcspn($path, '#'))] : [$path];
+    return first_match($patterns, ...array_map(static fn (string $p): string => fold(decode_all($p)), $read)) !== null;
 }
 
 /** @return string[] what is wrong with a config; empty when it is valid */
@@ -667,11 +734,20 @@ const DEFAULT_SIZE = ['maxMb' => 50, 'over' => 'block'];
 const MB = 1_048_576;
 /** What the events of a request that is too large name as its rule. */
 const SIZE_RULE = ['id' => 'request-size', 'reason' => 'Requests larger than this app takes'];
+/** The rule Doxa fills by itself with addresses attacking now. The owner's allow rules come before it, after every other block. */
+const DOXA_BLOCKS = 'doxa-blocked-addresses';
+/** What events say of the owner's own rules. */
+const OWNER_BLOCK = 'Your own block rule';
+const OWNER_ALLOW = 'Your own allow rule';
 
 final class Decision
 {
-    /** @param bool $failed the check itself failed, so the request was let through and nothing more is counted for it */
-    public function __construct(public bool $block, public ?int $status = null, public ?int $retryAfter = null, public ?array $event = null, public bool $failed = false)
+    /**
+     * @param bool $failed the check itself failed, so the request was let through and nothing more is counted for it
+     * @param string|null $allowed the owner's allow rule that let it through. Then only its size can still refuse it, and
+     *   nothing it does is counted
+     */
+    public function __construct(public bool $block, public ?int $status = null, public ?int $retryAfter = null, public ?array $event = null, public bool $failed = false, public ?string $allowed = null)
     {
     }
 }
@@ -695,20 +771,26 @@ final class Guard
     /** @var callable */
     private $clock;
     private Store $store;
-    /** Groups in the store: limits and behaviour, each of this app only. */
+    /** Groups in the store: limits, behaviour and the codes of address checks, each of this app only. */
     private string $limits;
     private string $visitors;
+    private string $codes;
+    /** The owner's block and allow rules. One that can't be read is skipped, and the rest goes on. */
+    private ?AccessRules $access;
+    /** @var array<string, AddressSet> addresses blocked everywhere, by rule */
+    private array $blocked = [];
     /** @var array<string, string> what this guard looks for; see compile_lists() */
     private array $attackPatterns;
     /** @var array<string> */
     private array $secretPaths;
     /** @var array<string, string> */
     private array $bodyPatterns;
-    private array $metrics = ['checked' => 0, 'matched' => 0, 'blocked' => 0, 'wouldBlock' => 0, 'errors' => 0, 'byRule' => []];
+    private array $metrics = ['checked' => 0, 'matched' => 0, 'blocked' => 0, 'wouldBlock' => 0, 'errors' => 0, 'allowed' => 0, 'byRule' => []];
 
     /**
-     * @param callable|null $onBanned gets every request refused only because its address is already banned. There can be
-     *   thousands, so they are not sent to $onEvent; Reporter sums them (Doxa\Shield does this for you).
+     * @param callable|null $onBanned gets what there can be thousands of, so that $onEvent doesn't: requests refused only because
+     *   their address is already banned or on a list of blocked ones, and what the owner's own rules did. Reporter sums them
+     *   (Doxa\Shield does this for you). Without it, $onEvent gets the refusals other than of a banned address, one by one
      * @param string|null $app what keeps this app's counts and bans apart from those of others in the same store; see app_id()
      */
     public function __construct(array $cfg, ?callable $onEvent = null, ?callable $onRecord = null, ?Store $store = null, ?callable $clock = null, ?callable $onBanned = null, ?string $app = null)
@@ -732,6 +814,14 @@ final class Guard
         $app ??= app_id();
         $this->limits = "rl-$app";
         $this->visitors = "bh-$app";
+        $this->codes = "ac-$app";
+        $this->access = array_key_exists('access', $cfg) ? new AccessRules($cfg['access']) : null;
+    }
+
+    /** The owner's block and allow rules this guard can't follow, and why. It reads every rule. @return list<string> */
+    public function skippedRules(): array
+    {
+        return $this->access?->problems() ?? [];
     }
 
     /** Seconds, to the millisecond. */
@@ -745,10 +835,12 @@ final class Guard
         return gmdate('Y-m-d\TH:i:s', (int) $t) . sprintf('.%03dZ', (int) round(($t - (int) $t) * 1000));
     }
 
-    private function emit(array $event, bool $banned = false): void
+    /** @param bool $sum there can be thousands of it: see $onBanned */
+    private function emit(array $event, bool $sum = false): void
     {
         try {
-            $sink = $banned ? $this->onBanned : $this->onEvent;
+            $single = !$sum || ($this->onBanned === null && !in_array($event['action'], ['allowed', 'unsure'], true) && ($event['detail'] ?? null) !== 'banned');
+            $sink = $single ? $this->onEvent : $this->onBanned;
             if ($sink) {
                 $sink($event);
             }
@@ -758,10 +850,10 @@ final class Guard
     }
 
     /** Something in the guard itself went wrong. Said, so that it is not silent; the request goes through. */
-    private function fault(\Throwable $e, string $ip, string $method, string $path): void
+    private function fault(\Throwable $e, string $ip, string $method, string $path, bool $sum = false): void
     {
         $this->metrics['errors']++;
-        $this->emit(['at' => self::iso(microtime(true)), 'ruleId' => 'guard:error', 'action' => 'error', 'ip' => $ip, 'method' => substr(strtoupper($method), 0, 10), 'path' => cut($path, 200), 'reason' => cut('guard check failed open: ' . $e->getMessage(), 200)]);
+        $this->emit(['at' => self::iso(microtime(true)), 'ruleId' => 'guard:error', 'action' => 'error', 'ip' => $ip, 'method' => substr(strtoupper($method), 0, 10), 'path' => cut($path, 200), 'reason' => cut('guard check failed open: ' . $e->getMessage(), 200)], $sum);
     }
 
     /**
@@ -771,22 +863,32 @@ final class Guard
      * @param string $body what the request carries, as text: see sent_text() and psr_body(). It is looked through for
      *   attacks and forgotten: an event holds only the short piece that gives an attack away, with secrets hidden. For a
      *   request of any length, see judge()
+     * @param string|null $fingerprint the client's JA3 or JA4, from an edge you trust: see proxy_fingerprint(). An attack
+     *   then bans that client at the address, not everyone who shares the address
+     * @param Caller|null $caller how it came in, for the owner's block and allow rules: see sent_caller() and psr_caller().
+     *   Without it no address is certain, so no allow rule applies
      */
-    public function check(string $ip, string $method, string $path, string $query = '', ?string $userAgent = null, ?string $acceptLanguage = null, string $body = ''): Decision
+    public function check(string $ip, string $method, string $path, string $query = '', ?string $userAgent = null, ?string $acceptLanguage = null, string $body = '', ?string $fingerprint = null, ?Caller $caller = null): Decision
     {
         $this->metrics['checked']++;
         $method = strtoupper($method);
+        if ($this->access !== null && !$this->access->idle) {
+            $own = $this->byOwner($this->access, $ip, $method, $path, $query, $userAgent, $acceptLanguage, $body, $caller ?? new Caller());
+            if ($own !== null) {
+                return $own;
+            }
+        }
+        $fingerprint = clean_fingerprint($fingerprint);
         $fault = $skip = null;
         foreach ($this->rules as $rule) {
             try {
                 $skip ??= $this->skipped($ip, $path);
-                $hit = $this->decide($rule, $skip, $ip, $method, $path, $query, $userAgent, $acceptLanguage, $body);
+                $hit = $this->decide($rule, $skip, $ip, $method, $path, $query, $userAgent, $acceptLanguage, $body, $fingerprint);
                 if ($hit === null) {
                     continue;
                 }
                 [$d, $detail, $quiet] = $hit;
-                $tool = $detail === 'attack_tool' ? attack_tool($userAgent, $this->cfg['signatures']['attackTools'] ?? null) : null;
-                return $this->caught($rule, $d, $ip, $method, $path, $detail, $hit[3] ?? null, $quiet, $tool);
+                return $this->caught($rule, $d, $ip, $method, $path, $detail, $hit[3] ?? null, $quiet, $this->toolIn($detail, $userAgent), fingerprint: $hit[4] ?? null);
             } catch (\Throwable $e) {
                 $fault ??= $e; // the other rules still count
             }
@@ -797,15 +899,110 @@ final class Guard
         return new Decision(false, failed: $fault !== null);
     }
 
+    /** What the owner's own rules say of a request: refuse it, let it through, or nothing. Blocks come first, so they win. */
+    private function byOwner(AccessRules $rules, string $ip, string $method, string $path, string $query, ?string $ua, ?string $lang, string $body, Caller $caller): ?Decision
+    {
+        try {
+            $code = $rules->codeIn($path);
+            if ($code !== null && $this->isFirst($code)) {
+                $this->emit(['at' => self::iso($this->now()), 'ruleId' => 'address-check', 'action' => 'address_check', 'ip' => $ip, 'method' => $method, 'path' => CHECK_PATH, 'reason' => 'The address check from the dashboard', 'detail' => check_detail($code, $caller)]);
+            }
+        } catch (\Throwable $e) {
+            $this->fault($e, $ip, $method, $path, true); // the owner's rules still hold
+        }
+        $asking = $rules->ask($ip, $method, $path, $query, $body, $caller, $this->now());
+        foreach ($rules->blocks as $rule) {
+            try {
+                $hit = $asking->blocked($rule);
+                if ($hit !== null) {
+                    return $this->caught(['id' => $rule->r['id'], 'reason' => OWNER_BLOCK], new Decision(true, 403), $ip, $method, $path, $hit['detail'], quiet: true);
+                }
+            } catch (\Throwable $e) {
+                $this->fault($e, $ip, $method, $path, true); // the other rules still hold
+            }
+        }
+        try {
+            $id = $asking->allowedBy();
+            if ($id === null) {
+                return null;
+            }
+            if (!$asking->sure()) {
+                $this->letThrough($id, 'unsure', $ip, $method, $path);
+                return null;
+            }
+            foreach ($this->rules as $rule) {
+                if ($rule['kind'] === 'block_ip' && $rule['id'] !== DOXA_BLOCKS && $this->isBlocked($rule, $ip)) {
+                    return $this->caught($rule, new Decision(true, 403), $ip, $method, $path, null, quiet: true);
+                }
+            }
+            $this->letThrough($id, 'allowed', $ip, $method, $path, $this->noticed($ip, $method, $path, $query, $ua, $lang, $body));
+            $this->metrics['allowed']++;
+            return new Decision(false, allowed: $id);
+        } catch (\Throwable $e) {
+            $this->fault($e, $ip, $method, $path, true); // the normal checks apply
+            return null;
+        }
+    }
+
+    /** Each code of an address check is told once, by whichever of the app's processes sees it first: a second request with it is any other. */
+    private function isFirst(string $code): bool
+    {
+        $first = false;
+        $this->store->update($this->codes, $code, 86400, $this->now(), static function (?array $seen) use (&$first): ?array {
+            $first = $seen === null;
+            return $first ? ['told' => 1] : null;
+        });
+        return $first;
+    }
+
+    /** Write down what an allow rule did, or would have done. Of an ordinary request only that it came, not where it went. */
+    private function letThrough(string $id, string $action, string $ip, string $method, string $path, array $more = []): void
+    {
+        $this->emit(['at' => self::iso($this->now()), 'ruleId' => $id, 'action' => $action, 'ip' => $ip, 'method' => $method, 'path' => isset($more['detail']) ? cut($path, 200) : '', 'reason' => OWNER_ALLOW] + $more, true);
+    }
+
+    /**
+     * What Shield would have said of a request that the owner's allow rule lets through. Nothing is counted.
+     *
+     * @return array{detail?: string, matched?: string, tool?: string}
+     */
+    private function noticed(string $ip, string $method, string $path, string $query, ?string $ua, ?string $lang, string $body): array
+    {
+        $skip = $this->skipped($ip, $path);
+        foreach ($this->behaviour() as $rule) {
+            $rule = ['watch' => array_diff($rule['watch'], $skip)] + $rule;
+            [, $detail, $matched] = $this->onItsFace($rule, $method, $path, $query) ?? [null, null, null];
+            if ($detail === null) {
+                [, $detail, , $matched] = $this->onBody($rule, $body) ?? [null, null, null, null];
+            }
+            if ($detail !== null) {
+                return ['detail' => $detail] + ((string) $matched === '' ? [] : ['matched' => $matched]);
+            }
+        }
+        foreach ($this->rules as $rule) {
+            $detail = $rule['kind'] === 'bot' ? $this->decide($rule, $skip, $ip, $method, $path, $query, $ua, $lang, $body, null)[1] ?? null : null;
+            if ($detail !== null) {
+                return ['detail' => $detail] + array_filter(['tool' => $this->toolIn($detail, $ua)]);
+            }
+        }
+        return [];
+    }
+
+    /** Which attack tool it was, for a bot rule that caught one. */
+    private function toolIn(?string $detail, ?string $userAgent): ?string
+    {
+        return $detail === 'attack_tool' ? attack_tool($userAgent, $this->cfg['signatures']['attackTools'] ?? null) : null;
+    }
+
     /** Count it, make its event, and refuse it when the guard is to. $watch: it is only to be reported, whatever the mode. */
-    private function caught(array $rule, Decision $d, string $ip, string $method, string $path, ?string $detail, ?string $matched = null, bool $quiet = false, ?string $tool = null, bool $watch = false): Decision
+    private function caught(array $rule, Decision $d, string $ip, string $method, string $path, ?string $detail, ?string $matched = null, bool $quiet = false, ?string $tool = null, bool $watch = false, ?string $fingerprint = null): Decision
     {
         $enforce = $this->mode === 'enforce' && !$watch;
         $this->metrics['matched']++;
         $this->metrics[$enforce ? 'blocked' : 'wouldBlock']++;
         $this->metrics['byRule'][$rule['id']] = ($this->metrics['byRule'][$rule['id']] ?? 0) + 1;
         $event = array_replace($this->event($rule, $ip, $method, $path, $detail), ['action' => $enforce ? 'blocked' : 'would_block']);
-        $event += ($matched === null || $matched === '' ? [] : ['matched' => $matched]) + ($tool === null ? [] : ['tool' => $tool]);
+        $event += ($fingerprint === null ? [] : ['fingerprint' => $fingerprint]) + ($matched === null || $matched === '' ? [] : ['matched' => $matched]) + ($tool === null ? [] : ['tool' => $tool]);
         $this->emit($event, $quiet);
         if (!$enforce) {
             return new Decision(false, null, null, $event);
@@ -866,8 +1063,8 @@ final class Guard
     {
         $method = strtoupper($method);
         try {
-            // Shield's own refusals are not the app's errors.
-            if (!($decision && ($decision->block || $decision->event || $decision->failed))) {
+            // Shield's own refusals are not the app's errors, and what the owner trusts is not counted.
+            if (!($decision && ($decision->block || $decision->event || $decision->failed || $decision->allowed !== null))) {
                 $skip = $this->skipped($ip, $path);
                 foreach ($this->rules as $rule) {
                     $started = $rule['kind'] === 'behavior' ? $this->onResponse(['watch' => array_diff($rule['watch'], $skip)] + $rule, $ip, $path, $status) : null;
@@ -910,9 +1107,9 @@ final class Guard
     }
 
     /**
-     * Addresses banned right now, by any of the app's processes.
+     * Addresses banned right now, by any of the app's processes. With a fingerprint, only that client is banned there.
      *
-     * @return list<array{ruleId: string, address: string, until: string, strikes: int}>
+     * @return list<array{ruleId: string, address: string, fingerprint?: string, until: string, strikes: int}>
      */
     public function banned(): array
     {
@@ -920,21 +1117,33 @@ final class Guard
         $t = $this->now();
         $ids = array_column($this->behaviour(), 'id');
         foreach ($this->store->all($this->visitors, $t) as $id => $s) {
-            [$rule, $address] = explode('|', $id, 2);
+            [$rule, $address, $fingerprint] = array_pad(explode('|', $id, 3), 3, null);
             if ($s['banUntil'] > $t && in_array($rule, $ids, true)) {
-                $out[] = ['ruleId' => $rule, 'address' => $address, 'until' => self::iso($s['banUntil']), 'strikes' => $s['strikes']];
+                $out[] = ['ruleId' => $rule, 'address' => $address] + ($fingerprint === null ? [] : ['fingerprint' => $fingerprint]) + ['until' => self::iso($s['banUntil']), 'strikes' => $s['strikes']];
             }
         }
         return $out;
     }
 
-    /** Lift a ban early, in every process. */
+    /** Lift every ban at an address early, in every process: of the address itself, and of single clients there. */
     public function unban(string $ip): bool
     {
         $any = false;
         $t = $this->now();
+        $keep = []; // for how long, by id
         foreach ($this->behaviour() as $rule) {
-            $this->store->update($this->visitors, $rule['id'] . '|' . rate_key($ip), self::keepFor($rule), $t, static function (?array $s) use ($t, &$any): ?array {
+            $keep[self::visitor($rule, $ip)] = self::keepFor($rule);
+        }
+        // The store can't say which clients it has at an address: they are in other boxes than the address itself.
+        foreach ($this->store->all($this->visitors, $t) as $id => $s) {
+            $address = implode('|', array_slice(explode('|', $id, 3), 0, 2));
+            if ($s['banUntil'] > $t && isset($keep[$address])) {
+                $keep[$id] = $keep[$address];
+            }
+        }
+        foreach ($keep as $id => $ttl) {
+            // Looked at again, since the ban may have ended or changed by now.
+            $this->store->update($this->visitors, $id, $ttl, $t, static function (?array $s) use ($t, &$any): ?array {
                 if ($s === null || $s['banUntil'] <= $t) {
                     return null;
                 }
@@ -956,20 +1165,12 @@ final class Guard
         return array_filter($this->rules, static fn (array $r): bool => $r['kind'] === 'behavior');
     }
 
-    /** @return array{0: Decision, 1: ?string, 2: bool}|null the refusal, why, and whether it is only because of a ban */
-    private function decide(array $rule, array $skip, string $ip, string $method, string $path, string $query, ?string $ua, ?string $lang, string $body): ?array
+    /** @return array{0: Decision, 1: ?string, 2: bool, 3?: ?string, 4?: ?string}|null the refusal, why, whether there can be thousands of it, the piece that gives an attack away, and the fingerprint when this is about the client */
+    private function decide(array $rule, array $skip, string $ip, string $method, string $path, string $query, ?string $ua, ?string $lang, string $body, ?string $fingerprint): ?array
     {
         switch ($rule['kind']) {
             case 'block_ip':
-                if (isset($rule['until']) && until_time($rule['until']) <= $this->now()) {
-                    return null;
-                }
-                foreach ($rule['ips'] as $n) {
-                    if (ip_in($ip, $n)) {
-                        return [new Decision(true, 403), null, false];
-                    }
-                }
-                return null;
+                return $this->isBlocked($rule, $ip) ? [new Decision(true, 403), null, true] : null;
             case 'bot':
                 if (rule_paths($rule) && !self::onPath($rule, $path)) {
                     return null;
@@ -982,9 +1183,9 @@ final class Guard
                         }
                     }
                 }
-                return $cat ? [new Decision(true, 403), $cat, false] : null;
+                return $cat ? [new Decision(true, 403), $cat, false, null, $fingerprint] : null;
             case 'behavior':
-                return $this->onRequest(['watch' => array_diff($rule['watch'], $skip)] + $rule, $ip, $method, $path, $query, $body);
+                return $this->onRequest(['watch' => array_diff($rule['watch'], $skip)] + $rule, $ip, $method, $path, $query, $body, $fingerprint);
             default:
                 if (in_array('rate_limit', $skip, true) || (isset($rule['method']) && $rule['method'] !== $method) || !(self::onPath($rule, $path) || (self::coversSignIn($rule) && is_sign_in_path($path)))) {
                     return null;
@@ -999,6 +1200,12 @@ final class Guard
                 }
                 return [new Decision(true, 429, max(1, (int) ceil($start + $rule['windowSec'] - $t))), null, false];
         }
+    }
+
+    /** Whether a block_ip rule has this address, however it is written, and has not ended. */
+    private function isBlocked(array $rule, string $ip): bool
+    {
+        return !(isset($rule['until']) && until_time($rule['until']) <= $this->now()) && ($this->blocked[$rule['id']] ??= new AddressSet($rule['ips']))->lists($ip);
     }
 
     /** The checks the owner's exceptions skip for this call. */
@@ -1047,20 +1254,32 @@ final class Guard
         return max($rule['windowSec'] ?? 600, MAX_BAN_SEC) + 86400;
     }
 
+    /** What bans and counts are kept under: the address, or one client at it. */
+    private static function visitor(array $rule, string $ip, ?string $fingerprint = null): string
+    {
+        return $rule['id'] . '|' . rate_key($ip) . ($fingerprint === null ? '' : "|$fingerprint");
+    }
+
+    /** Only reads, so that looking changes neither counts nor what goes first when a box is full. */
+    private function isBanned(string $id, float $t): bool
+    {
+        return ($this->store->get($this->visitors, $id, $t)['banUntil'] ?? 0) > $t;
+    }
+
     /**
-     * Count one signal against an address, in one step with every other request.
+     * Count one signal against a visitor(), in one step with every other request.
      *
      * @param string|null $page for not_found, which counts different pages
-     * @return array{0: bool, 1: ?string} whether the address was banned already, and if this started a ban, what about it
+     * @return array{0: bool, 1: ?string} whether the visitor was banned already, and if this started a ban, what about it
      */
-    private function count(array $rule, string $ip, string $signal, ?string $page = null): array
+    private function count(array $rule, string $id, string $signal, ?string $page = null): array
     {
         $t = $this->now();
         $window = $rule['windowSec'] ?? 600;
         $limit = $rule['thresholds'][$signal] ?? DEFAULT_THRESHOLDS[$signal];
         $banned = false;
         $started = null;
-        $this->store->update($this->visitors, $rule['id'] . '|' . rate_key($ip), self::keepFor($rule), $t, static function (?array $s) use ($rule, $signal, $page, $t, $window, $limit, &$banned, &$started): array {
+        $this->store->update($this->visitors, $id, self::keepFor($rule), $t, static function (?array $s) use ($rule, $signal, $page, $t, $window, $limit, &$banned, &$started): array {
             $banned = $s !== null && $s['banUntil'] > $t;
             if ($s === null || ($t - $s['start'] >= $window && !$banned)) {
                 $s = ['start' => $t, 'counts' => [], 'missing' => [], 'banUntil' => 0, 'strikes' => $s['strikes'] ?? 0];
@@ -1086,37 +1305,53 @@ final class Guard
         return [$banned, $started];
     }
 
-    private function onRequest(array $rule, string $ip, string $method, string $path, string $query, string $body): ?array
+    /**
+     * Bans in force, and requests that are attacks on their face. With a fingerprint those count against, and ban, that
+     * client at the address. What the app answers (onResponse) always counts against the address: there the number of tries
+     * is the attack, and a client that changes its fingerprint must not get a fresh count. A ban on the address is for every
+     * client there.
+     */
+    private function onRequest(array $rule, string $ip, string $method, string $path, string $query, string $body, ?string $fingerprint): ?array
     {
         $exempt = $this->exempt($rule, $ip);
         $t = $this->now();
-        if (!$exempt && ($this->store->get($this->visitors, $rule['id'] . '|' . rate_key($ip), $t)['banUntil'] ?? 0) > $t) {
+        if (!$exempt && $this->isBanned(self::visitor($rule, $ip), $t)) {
             return [new Decision(true, 403), 'banned', true];
         }
-        $detail = $signal = $matched = null;
+        $visitor = self::visitor($rule, $ip, $fingerprint);
+        if (!$exempt && $fingerprint !== null && $this->isBanned($visitor, $t)) {
+            return [new Decision(true, 403), 'banned', true, null, $fingerprint];
+        }
+        [$signal, $detail, $matched] = $this->onItsFace($rule, $method, $path, $query) ?? [null, null, null];
+        if ($signal === null) {
+            $hit = $this->onBody($rule, $body); // last, and never a step towards a ban: see Body.php
+            return $hit === null ? null : [...$hit, $fingerprint];
+        }
+        [$banned, $started] = $exempt ? [false, null] : $this->count($rule, $visitor, $signal);
+        if ($banned) {
+            return [new Decision(true, 403), 'banned', true, null, $fingerprint]; // by another request, just now
+        }
+        return [new Decision(true, 403), $started === null ? $detail : "$detail; $started", false, $matched, $fingerprint];
+    }
+
+    /** What gives an attack away before the app answers. Nothing is counted. @return array{0: string, 1: string, 2: ?string}|null which signal it is, why, and the piece that gives it away */
+    private function onItsFace(array $rule, string $method, string $path, string $query): ?array
+    {
         if (in_array('attack_patterns', $rule['watch'], true)) {
             foreach (stretches($query) as $i => $part) {
-                [$detail, $matched] = attack_in($i === 0 ? $path : '', $part, $this->attackPatterns) ?? [null, null];
-                if ($detail !== null) {
-                    break;
+                $found = attack_in($i === 0 ? $path : '', $part, $this->attackPatterns);
+                if ($found !== null) {
+                    return ['attack_patterns', ...$found];
                 }
             }
-            $signal = $detail === null ? null : 'attack_patterns';
         }
-        if ($signal === null && in_array('secret_files', $rule['watch'], true) && is_secret_path($path, $this->secretPaths)) {
-            $detail = $signal = 'secret_files';
+        if (in_array('secret_files', $rule['watch'], true) && is_secret_path($path, $this->secretPaths)) {
+            return ['secret_files', 'secret_files', null];
         }
-        if ($signal === null && in_array('odd_methods', $rule['watch'], true) && in_array($method, ODD_METHODS, true)) {
-            $detail = $signal = 'odd_methods';
+        if (in_array('odd_methods', $rule['watch'], true) && in_array($method, ODD_METHODS, true)) {
+            return ['odd_methods', 'odd_methods', null];
         }
-        if ($signal === null) {
-            return $this->onBody($rule, $body); // last, and never a step towards a ban: see Body.php
-        }
-        [$banned, $started] = $exempt ? [false, null] : $this->count($rule, $ip, $signal);
-        if ($banned) {
-            return [new Decision(true, 403), 'banned', true]; // by another request, just now
-        }
-        return [new Decision(true, 403), $started === null ? $detail : "$detail; $started", false, $matched];
+        return null;
     }
 
     private function onBody(array $rule, string $text): ?array
@@ -1140,7 +1375,7 @@ final class Guard
         if ($signal === 'not_found' && first_match([HARMLESS_404], fold($path)) !== null) {
             return null;
         }
-        return $this->count($rule, $ip, $signal, $signal === 'not_found' ? $path : null)[1];
+        return $this->count($rule, self::visitor($rule, $ip), $signal, $signal === 'not_found' ? $path : null)[1];
     }
 }
 
@@ -1214,21 +1449,22 @@ function send_block(Decision $d): void
  */
 function split_target(string $target): array
 {
-    $target = (string) preg_replace('~^[a-z][a-z0-9+.\-]*://[^/?#]*~i', '', $target);
+    $target = preg_replace('~^[a-z][a-z0-9+.\-]*://[^/?#]*~i', '', $target) ?? $target;
     $n = strcspn($target, '?#');
     return [substr($target, 0, $n) ?: '/', substr($target, $n + 1)];
 }
 
 /**
  * This request's path and query, as sent. /index.php/login is /login to the app, so it is to the rules; the third is
- * the path just as it came, for path_allowed().
+ * the path just as it came, for path_allowed(), with what follows a # still in it.
  *
  * @return array{0: string, 1: string, 2: string}
  */
 function request_target(): array
 {
-    [$path, $query] = split_target((string) ($_SERVER['REQUEST_URI'] ?? ($_SERVER['PHP_SELF'] ?? '/') . '?' . ($_SERVER['QUERY_STRING'] ?? '')));
-    $sent = $path;
+    $target = (string) ($_SERVER['REQUEST_URI'] ?? ($_SERVER['PHP_SELF'] ?? '/') . '?' . ($_SERVER['QUERY_STRING'] ?? ''));
+    [$path, $query] = split_target($target);
+    $sent = whole_path($target);
     $script = match_path((string) ($_SERVER['SCRIPT_NAME'] ?? ''));
     // Only when it names the file that runs: Apache can call the first folder of any address the script, and /actuator/env
     // must not be read as /env.
@@ -1237,6 +1473,29 @@ function request_target(): array
         $path = substr($plain, strlen($script));
     }
     return [$path, $query, $sent];
+}
+
+/** How the request came in that plain PHP is answering, for the owner's block and allow rules. */
+function sent_caller(bool|int $trustProxy): Caller
+{
+    return new Caller(
+        (string) ($_SERVER['REMOTE_ADDR'] ?? ''),
+        proxy_count($trustProxy),
+        static fn (string $name): mixed => $_SERVER['HTTP_' . strtoupper(strtr($name, '-', '_'))] ?? null,
+        static fn (): array => [as_sent($_SERVER['REQUEST_URI'] ?? null), []],
+    );
+}
+
+/** The same for a PSR-7 request. What a middleware before this one made of its address or its method counts beside what was sent. */
+function psr_caller(\Psr\Http\Message\ServerRequestInterface $request, bool|int $trustProxy): Caller
+{
+    $server = $request->getServerParams();
+    return new Caller(
+        (string) ($server['REMOTE_ADDR'] ?? ''),
+        proxy_count($trustProxy),
+        static fn (string $name): array => $request->getHeader($name),
+        static fn (): array => [[$request->getUri()->getPath() ?: '/', ...as_sent($server['REQUEST_URI'] ?? null)], (array) ($server['REQUEST_METHOD'] ?? [])],
+    );
 }
 
 /** The path and query of a PSR-7 request, as sent where the server says so. @return array{0: string, 1: string} */
@@ -1289,22 +1548,22 @@ function psr_handle(\Psr\Http\Message\ServerRequestInterface $request, \Psr\Http
 }
 
 /** Judge the request that plain PHP is answering. $text becomes what it carries, as far as the guard read it. */
-function judge_sent(Guard $guard, string $ip, string $method, string $path, string $query, ?string $ua, ?string &$text = null): Decision
+function judge_sent(Guard $guard, string $ip, string $method, string $path, string $query, ?string $ua, ?string &$text = null, ?string $fingerprint = null, ?Caller $caller = null): Decision
 {
     $language = isset($_SERVER['HTTP_ACCEPT_LANGUAGE']) ? (string) $_SERVER['HTTP_ACCEPT_LANGUAGE'] : null;
     return judge($guard, $guard->follow($ip, $method, $path), (int) ($_SERVER['CONTENT_LENGTH'] ?? $_SERVER['HTTP_CONTENT_LENGTH'] ?? 0),
-        static function (string $body) use ($guard, $ip, $method, $path, $query, $ua, $language, &$text): Decision {
-            return $guard->check($ip, $method, $path, $query, $ua, $language, $text = $body);
+        static function (string $body) use ($guard, $ip, $method, $path, $query, $ua, $language, $fingerprint, $caller, &$text): Decision {
+            return $guard->check($ip, $method, $path, $query, $ua, $language, $text = $body, $fingerprint, $caller);
         }, sent(...));
 }
 
 /** Judge a PSR-7 request. $request becomes the one to hand on, and $text what it carries, as far as the guard read it. */
-function judge_psr(Guard $guard, string $ip, string $method, string $path, string $query, ?string $ua, \Psr\Http\Message\ServerRequestInterface &$request, ?string &$text = null): Decision
+function judge_psr(Guard $guard, string $ip, string $method, string $path, string $query, ?string $ua, \Psr\Http\Message\ServerRequestInterface &$request, ?string &$text = null, ?string $fingerprint = null, ?Caller $caller = null): Decision
 {
     $language = $request->getHeaderLine('Accept-Language') ?: null;
     return judge($guard, $guard->follow($ip, $method, $path), (int) $request->getHeaderLine('Content-Length'),
-        static function (string $body) use ($guard, $ip, $method, $path, $query, $ua, $language, &$text): Decision {
-            return $guard->check($ip, $method, $path, $query, $ua, $language, $text = $body);
+        static function (string $body) use ($guard, $ip, $method, $path, $query, $ua, $language, $fingerprint, $caller, &$text): Decision {
+            return $guard->check($ip, $method, $path, $query, $ua, $language, $text = $body, $fingerprint, $caller);
         },
         static function () use (&$request): Sent {
             [$request, $sent] = psr_sent($request);
@@ -1326,9 +1585,10 @@ function final_status(): ?int
  * Plain PHP: call at the top of index.php. Refuses the request (and exits) when
  * Shield says so; otherwise records the response at the end. Set $trustProxy
  * only behind a proxy that adds to X-Forwarded-For: true for one, or how many there are (README.md, "Behind proxies").
+ * $fingerprint, as ['header' => 'x-ja4', 'from' => ['10.0.0.0/8']], is for a TLS edge of your own: see proxy_fingerprint().
  * Never throws: when Shield itself fails, the request goes through.
  */
-function protect(Guard $guard, bool|int $trustProxy = false): void
+function protect(Guard $guard, bool|int $trustProxy = false, ?array $fingerprint = null): void
 {
     try {
         $ip = client_address((string) ($_SERVER['HTTP_X_FORWARDED_FOR'] ?? ''), (string) ($_SERVER['REMOTE_ADDR'] ?? ''), $trustProxy);
@@ -1336,7 +1596,7 @@ function protect(Guard $guard, bool|int $trustProxy = false): void
         [$path, $query] = request_target();
         $ua = isset($_SERVER['HTTP_USER_AGENT']) ? (string) $_SERVER['HTTP_USER_AGENT'] : null;
         $started = microtime(true);
-        $d = judge_sent($guard, $ip, $method, $path, $query, $ua);
+        $d = judge_sent($guard, $ip, $method, $path, $query, $ua, fingerprint: sent_fingerprint($fingerprint), caller: sent_caller($trustProxy));
         if (!$d->block) {
             register_shutdown_function(static function () use ($guard, $ip, $method, $path, $ua, $d, $started): void {
                 $guard->record($ip, $method, $path, final_status(), (microtime(true) - $started) * 1000, $ua, $d);

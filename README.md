@@ -41,7 +41,7 @@ Set `DOXA_KEY` (or `'key'`) to the app key from your dashboard. PHP-FPM hides th
 pool passes it on (`env[DOXA_KEY] = $DOXA_KEY`). Then:
 
 - **Rules** come from Doxa, signed, and are checked with a key built into the package before they are used. Shield asks
-  again about every 5 minutes, if there is traffic. Only data is fetched, never code. If Doxa can't be reached, or a set
+  again about every minute, if there is traffic. Only data is fetched, never code. If Doxa can't be reached, or a set
   of rules doesn't check out, the ones in force stay. Bans survive an update.
 - **Attack patterns** come with them: the app gets Doxa's full list, updated without a deploy. Without a key, or before
   the first rules arrive, a basic list protects.
@@ -51,9 +51,10 @@ pool passes it on (`env[DOXA_KEY] = $DOXA_KEY`). Then:
 Without a key the starter rules below run offline and nothing is sent anywhere. `'cloud' => false` ignores the key.
 
 A finding holds the time, the visitor's address, the method, the path (at most 200 characters), the rule and what it
-matched, and the name of a known attack tool. For an attack in the query string or in what was sent it also holds the piece
-of text that gives it away: at most 80 characters, with secrets, long numbers and email addresses hidden before it leaves
-your app. Never the rest of the request, its cookies or the key.
+matched, the name of a known attack tool, and the client's TLS fingerprint if
+[your edge passes it on](#people-who-share-an-address). For an attack in the query string or in what was sent it also holds
+the piece of text that gives it away: at most 80 characters, with secrets, long numbers and email addresses hidden before it
+leaves your app. Never the rest of the request, its cookies or the key.
 
 The signed rules are kept with the counters ([where](#where-it-keeps-things)), and their signature is checked again each
 time they are read.
@@ -64,8 +65,8 @@ after a response:
 - **PHP-FPM, FrankenPHP and LiteSpeed** close the visitor's connection first, so nobody waits.
 - **Laravel** does it in the middleware's `terminate()`, Octane included.
 - **Apache's mod_php** can't close the connection first. A request that Shield caught carries the findings, so the attacker
-  waits and not a visitor. About every 5 minutes one visitor's connection stays open a few seconds after the whole page was
-  sent, while new rules are fetched.
+  waits and not a visitor. About once a minute one visitor's connection stays open after the whole page was sent, while
+  Shield asks for new rules: usually for a moment, and 5 seconds at most for the rules if Doxa is slow.
 - **A worker loop of your own** (RoadRunner, Swoole): use `psr15()`, since `protect()` ends the script when it refuses a
   request. Call `$shield->afterResponse()` after each response and `$shield->flush()` before the worker stops. Without the
   first, one request about every minute does that work before it is answered.
@@ -117,18 +118,61 @@ The same in every Doxa guard:
 - Attack strings in what a request carries: a form, JSON, a webhook. Only that request is refused; see
   [What it reads](#what-it-reads).
 - Attack strings in the path or query, requests for secret files such as `/.env`, and TRACE or CONNECT: refused. An address
-  that keeps at it (3 attack strings, 2 secret files or 2 odd methods in 10 minutes) is banned for 2 minutes.
+  that keeps at it (3 attack strings, 2 secret files or 2 odd methods in 10 minutes) is banned for 2 minutes, or only the
+  client there: see [People who share an address](#people-who-share-an-address).
 
 A repeated ban is twice as long, up to **one hour at most**. Private addresses are never banned, since they are most often a
 proxy of your own.
 
 **Signed-in users are checked like everyone else.** An attacker can sign in with a stolen password or simply register.
 
-Refusals are 403 or 429 with a small page that repeats nothing from the request. Each refusal is one event, except what a
-banned address is refused: that is summed and sent as one event for each address and page, with a `count`.
+Refusals are 403, 413 or 429 with a small page that repeats nothing from the request. Each refusal is one event, except what a
+banned address or [a block of your own](#block-and-allow-rules) is refused: that is summed, with a `count`. A banned address
+gives one event for each page, and a block one for each address, with the first page it asked for.
 
 **Your own rules:** pass `'config'`, an array or the path of a `doxa-shield.json`. With a key they apply until the first
 rules from Doxa arrive.
+
+## Block and allow rules
+
+Your own rules on who may come in. Shield asks them before its own. Add them on the dashboard's **Your rules** tab, under
+**Block and allow**, from version 1.3.0 of this package:
+
+- A **block rule** refuses addresses, pages, methods, or a mix of them. It can leave some addresses alone ("except") and end
+  on a day. `/admin` covers everything under it, and the other ways to write it, such as `/ADMIN` and `/admin.php`. A name
+  that goes on, such as `/admin-help` or `/admin.php.bak`, is another page. To close a page, name the page and not only
+  a method: a form can ask for another method, and only its first 256 KB are looked at for that. A block is an extra lock:
+  keep the sign-in.
+- An **allow rule** trusts an address, on every page or on some. Shield's checks, limits and bans don't stop it, but the size
+  limit still does. What it lets through is still counted, and attacks among it are shown first.
+- When both match, the block wins.
+
+An older version follows only a block of an address on every page, and the tab says so.
+
+**Allow rules and "except" count only when Shield is certain of the address**, because anybody can write one in a header. Run
+the address check on that tab first. Until it passes, Shield checks those calls like all others. In PHP:
+
+- With Apache's `mod_remoteip`, neither PHP nor the check can see that the address came from a header. List your own proxies in `RemoteIPInternalProxy` or `RemoteIPTrustedProxy`, and let nobody reach Apache round them. Without such a list Apache believes everybody.
+- If your proxy lets headers with an underscore through, PHP takes `X_Forwarded_For` for `X-Forwarded-For`, and anybody can add an address. The check finds that. Let the proxy remove such headers.
+- An app in a subfolder, or behind `/index.php/…`, has two paths: the one the visitor sent and the one your framework sees. A block for some pages covers both. An allow rule for some pages needs both on its list.
+- If you use `Doxa\Guard\Guard` yourself, pass `caller:` to `check()`: `Doxa\Guard\sent_caller()` or, with PSR-7, `psr_caller()` says how the request came in. `Shield` and the middlewares do that for you.
+
+In a rules file of your own, where no check runs, you state how visitors reach the app:
+
+```json
+"access": {
+  "hops": 1,
+  "proxies": ["10.0.3.0/24"],
+  "rules": [
+    { "id": "close-admin", "do": "block", "paths": ["/admin"], "except": ["203.0.113.7"] },
+    { "id": "our-partner", "do": "allow", "ips": ["198.51.100.20"], "paths": ["/api/partner"], "until": "2027-03-31T00:00:00.000Z" }
+  ]
+}
+```
+
+`hops` is the same number as `trustProxy`, and `proxies` are the addresses that connect to your app. State them only if nobody
+can reach the app without going through those proxies; otherwise a visitor can pretend to be on the list. A rule that can't be
+read is skipped whole and reported, and the others still count.
 
 ## What it reads
 
@@ -174,6 +218,31 @@ do this for you. nginx's `real_ip` leaves the header as it was: count as above.
 
 Get it right. Too low, and Shield sees a proxy's address and can block everyone behind it. Too high, or anything but `0`
 with no proxy, and visitors can fake theirs.
+
+### People who share an address
+
+Many people can share one address: a mobile network, an office. A ban on it shuts all of them out. If you have a TLS edge of
+your own that passes on each client's JA3 or JA4 fingerprint in a header, name that header and the proxies that write it, and
+an attack bans that client at the address, not everybody there:
+
+```php
+Doxa\Shield::make([
+    'fingerprint' => ['header' => 'x-ja4', 'from' => ['10.0.0.0/8']], // addresses or ranges of your proxies
+]);
+```
+
+In Laravel, set `DOXA_FINGERPRINT_HEADER` and `DOXA_FINGERPRINT_FROM`, with commas between the addresses. It is off by default.
+
+- **Your edge must overwrite the header** if a visitor sends it, not add a second one. A visitor who can choose a fingerprint
+  takes a new one for each attack and is never banned. To PHP `x_ja4` is the same header as `x-ja4`, so drop that one too, if
+  your web server doesn't.
+- **It is believed only on connections from the proxies in `from`**, going by who really connected (`REMOTE_ADDR`), never by
+  `X-Forwarded-For`. Apache's mod_remoteip puts the visitor's address there, so with it no fingerprint is believed.
+- **Pass on JA4 if you can.** Browsers shuffle what JA3 is made of, so one browser has many.
+- Anything that is no JA3 or JA4, or a header sent twice, counts as none, and the ban is on the address. Shield can't see that
+  it was sent twice behind nginx before 1.23 with PHP-FPM, or in PHP's own server before 8.2.25 and 8.3.13: PHP gets only one
+  of the two there, and that one is believed.
+- Guessing pages and passwords still counts for the whole address, and so do the limits.
 
 ## Leaving a path out
 
@@ -223,17 +292,17 @@ To see and lift bans:
 ```php
 $guard = Doxa\Shield::make()->guard(); // null when the config can't be used
 
-$guard?->banned();                // addresses banned now, with the rule and the end of each ban
-$guard?->unban('198.51.100.7');   // true when there was a ban to lift
+$guard?->banned();                // banned now, with the rule and the end of each ban; with a fingerprint: only that client
+$guard?->unban('198.51.100.7');   // lifts every ban there, also of single clients; true when there was one
 $guard?->metrics();               // requests checked and blocked, and hits of each rule: only since this object was made
 ```
 
 Easiest is to do this inside the app. A script sees the same bans only when it runs as PHP's user, with the same temp folder
 and the app's key, and never when they are in APCu.
 
-`$guard->check()` also takes a `body:`, the text that a request carries. `protect()` and the middleware read it for you.
-`Doxa\Guard\protect()` and `Doxa\Guard\Psr15Middleware` are the same without the defaults: they need a `Doxa\Guard\Guard`,
-trust no proxy, and are not connected to Doxa:
+`$guard->check()` also takes a `body:`, the text that a request carries, and a `fingerprint:`. `protect()` and the middleware
+read them for you. `Doxa\Guard\protect()` and `Doxa\Guard\Psr15Middleware` are the same without the defaults: they need a
+`Doxa\Guard\Guard`, trust no proxy (both take `trustProxy:` and `fingerprint:`), and are not connected to Doxa:
 
 ```php
 Doxa\Guard\protect(new Doxa\Guard\Guard(
@@ -285,7 +354,7 @@ Install the package; don't copy its code into your app. A copy gets no new signa
 **Without Composer.** Unpack a release on the server, outside the public folder:
 
 ```sh
-curl -fsSL -o doxa-guard.tar.gz https://github.com/doxa-security/guard-php/archive/refs/tags/v1.2.0.tar.gz
+curl -fsSL -o doxa-guard.tar.gz https://github.com/doxa-security/guard-php/archive/refs/tags/v1.3.0.tar.gz
 mkdir -p /opt/doxa-guard && tar -xzf doxa-guard.tar.gz -C /opt/doxa-guard --strip-components=1
 ```
 
